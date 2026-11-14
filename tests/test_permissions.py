@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import unittest
+import uuid
 from pathlib import Path
 
 from carrycode.permissions import (
@@ -226,6 +227,61 @@ class BashTest(Base):
         permissions, asker = self.make("y")
         decision = permissions.check("bash", {"command": '"sudo" -u root ls'}, TOOLS["bash"])
         self.assertFalse(decision.allowed)
+
+
+class ReadRootsTest(Base):
+    """Skill 根目录那种"只读范围"：读不问，写仍然是硬边界。
+
+    路径都用仓库外的位置（不真建目录，审批只看解析后的路径）：
+    只有真的在工作区外，才测得出"只读范围"和"工作区"的分别。
+    """
+
+    def setUp(self) -> None:
+        self.root = WORKSPACE.parent / f"outside-skill-root-{uuid.uuid4().hex}"
+        self.file = self.root / "SKILL.md"
+
+    def make_with_roots(self, *answers: str, mode: str = "ask"):
+        asker = FakeAsker(*answers)
+        permissions = Permissions(
+            mode=mode,
+            asker=asker,
+            workspace=WORKSPACE,
+            read_roots=(self.root,),
+        )
+        return permissions, asker
+
+    def test_read_inside_a_read_root_never_asks(self):
+        permissions, asker = self.make_with_roots("y")
+        decision = permissions.check(
+            "read_file", {"path": str(self.file)}, make_spec("read")
+        )
+        self.assertTrue(decision.allowed)
+        self.assertEqual(asker.requests, [], "Skill 根目录不是工作区外面")
+
+    def test_write_inside_a_read_root_is_still_a_hard_wall(self):
+        for mode in ("ask", "auto"):
+            permissions, asker = self.make_with_roots("y", mode=mode)
+            decision = permissions.check(
+                "write_file", {"path": str(self.file), "content": "x"}, make_spec("write")
+            )
+            self.assertFalse(decision.allowed, f"{mode} 模式下也不该能写进 Skill 目录")
+            self.assertEqual(decision.message, MSG_OUTSIDE)
+            self.assertEqual(asker.requests, [], "硬边界不该问人")
+
+    def test_reads_next_to_a_read_root_still_ask(self):
+        sibling = WORKSPACE.parent / "elsewhere.md"
+        permissions, asker = self.make_with_roots("y")
+        decision = permissions.check("read_file", {"path": str(sibling)}, make_spec("read"))
+        self.assertTrue(decision.allowed)
+        self.assertEqual(len(asker.requests), 1, "只读范围之外的读仍然要问")
+
+    def test_readonly_mode_still_reads_skill_roots(self):
+        permissions, asker = self.make_with_roots(mode="readonly")
+        decision = permissions.check(
+            "read_file", {"path": str(self.file)}, make_spec("read")
+        )
+        self.assertTrue(decision.allowed)
+        self.assertEqual(asker.requests, [])
 
 
 class DispatchTest(Base):

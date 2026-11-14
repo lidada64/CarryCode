@@ -13,6 +13,7 @@ from . import (
     glob,
     grep,
     list_agents,
+    load_skill,
     read_file,
     spawn_agent,
     update_plan,
@@ -23,7 +24,8 @@ from .agents import bind as bind_agents
 from .tool import TOOLS, build_schemas, dispatch, register
 
 # 顺序 = 发给模型的顺序。新工具追加到末尾，不要插到中间。
-# 四个管理工具只给主 agent：worker 的清单是 subagents.py 里单独裁的那三个只读工具。
+# 四个管理工具只给主 agent：worker 的清单是 subagents.py 里单独裁的那三个只读工具
+# 加一个按白名单加载的 load_skill。
 _MODULES = (
     bash,
     read_file,
@@ -36,6 +38,7 @@ _MODULES = (
     list_agents,
     wait_agent,
     close_agent,
+    load_skill,
 )
 
 for _module in _MODULES:
@@ -52,4 +55,4 @@ for _module in _MODULES:
 
 TOOL_SCHEMAS = build_schemas()
 
-__all__ = ["TOOL_SCHEMAS", "TOOLS", "bind_agents", "dispatch", "update_plan"]
+__all__ = ["TOOL_SCHEMAS", "TOOLS", "bind_agents", "dispatch", "load_skill", "update_plan"]

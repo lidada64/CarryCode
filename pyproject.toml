@@ -1,10 +1,11 @@
 [project]
 name = "carrycode"
 version = "0.1.0"
-description = "CarryCode - a small, readable terminal code agent (Python stdlib only)"
+description = "CarryCode - a small, readable terminal code agent"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+# PyYAML 只用来读 SKILL.md 的 frontmatter；没装时 Skill 停用，其余功能照常
+dependencies = ["pyyaml>=6.0"]
 
 [project.optional-dependencies]
 render = ["rich>=13"]

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .base import MAX_OUTPUT_CHARS
+from .base import truncate_output
 
 # 一个工具的执行函数：收参数，返回 (给模型看的文本, 是不是失败)
 ToolRun = Callable[[dict[str, Any]], tuple[str, bool]]
@@ -96,12 +96,9 @@ def dispatch(call: dict[str, Any], permissions: Any) -> dict[str, Any]:
             except Exception as error:  # 工具自己写错了也要让模型看到
                 text, is_error = f"{type(error).__name__}: {error}", True
 
-    if len(text) > MAX_OUTPUT_CHARS:
-        text = text[:MAX_OUTPUT_CHARS] + f"\n…[truncated {len(text) - MAX_OUTPUT_CHARS} chars]"
-
     return {
         "type": "tool_result",
         "tool_use_id": call.get("id", ""),
-        "content": text,
+        "content": truncate_output(text),
         "is_error": is_error,
     }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import unittest
 
-from carrycode.render import render_markdown, render_plain, rich_available
+from carrycode.render import clip_output, render_markdown, render_plain, rich_available
 
 
 class RichAvailabilityTest(unittest.TestCase):
@@ -55,6 +55,31 @@ class RenderMarkdownTest(unittest.TestCase):
         value = buffer.getvalue()
         self.assertIn("标题", value)
         self.assertIn("正文", value)
+
+
+class ClipOutputTest(unittest.TestCase):
+    def test_short_output_is_returned_unchanged(self):
+        text = "exit_code: 0\nstdout:\n两行"
+        self.assertEqual(clip_output(text), text)
+
+    def test_long_output_keeps_the_head_and_says_where_the_rest_is(self):
+        text = "\n".join(f"第 {index} 行" for index in range(30))
+        clipped = clip_output(text, limit=1000, lines=5)
+
+        self.assertTrue(clipped.startswith("第 0 行"))
+        self.assertIn("第 4 行", clipped)
+        self.assertNotIn("第 5 行", clipped)
+        self.assertIn("已截断", clipped)
+        self.assertIn(str(len(text)), clipped)
+
+    def test_char_limit_also_truncates(self):
+        clipped = clip_output("x" * 500, limit=100, lines=10)
+
+        self.assertTrue(clipped.startswith("x" * 100))
+        self.assertIn("已截断", clipped)
+
+    def test_empty_output_stays_empty(self):
+        self.assertEqual(clip_output(""), "")
 
 
 if __name__ == "__main__":

@@ -1,29 +1,40 @@
-"""CarryCode 最小 agent loop（纯标准库）。
+"""CarryCode 最小 agent loop（核心只用标准库；Skill 发现用 PyYAML）。
 
 一轮任务：
 
     用户 → 模型 → stop_reason=tool_use → dispatch() 执行工具 → 结果回传 → 模型继续
-    → 直到 stop_reason 不是 tool_use；这中间模型还可以派只读子 agent 去查事情
+    → 直到 stop_reason 不是 tool_use；这中间模型还可以派只读子 agent 去查事情，
+      或者用 load_skill 读一份本地 Skill 的正文
 
-用法：
+每一轮都写进会话文件（一个会话一个 JSONL），退出后能接着聊：
 
     .\\run-carrycode.cmd                      # 进对话框，一行一条任务
-    python -m carrycode "看看这个目录"        # 一次性跑完就退出
+    .\\run-carrycode.cmd --resume <id>        # 接着上次的会话聊（/sessions 里看 ID）
+    python -m carrycode "看看这个目录"        # 一次性跑完就退出，结束时打印会话 ID
 
-    对话框里：/help 看命令，/new 清空历史，/exit 或 Ctrl-D 退出，Ctrl-C 中断当前轮
+    对话框里：/help 看命令，/sessions 列会话，/resume <id> 恢复，
+    /new 开新会话，/exit 或 Ctrl-D 退出，Ctrl-C 中断当前轮
 
 配置：先读仓库根的 .env，再用同名环境变量覆盖
 
     ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL
+    CARRYCODE_SESSION_DIR（可选）换一个会话目录，测试和演示用
 
 文件分工：
 
-    __main__.py        入口：装配会话、主回合与收尾、对话框、终端输出
+    __main__.py        入口：装配会话、主回合与收尾、对话框、终端输出、恢复
     model.py           一次请求：锁、超时、错误转换（load_config 也在这里）
     agent_loop.py      模型 → 工具 → 模型的循环（主 agent 和子 agent 共用）
+    session_store.py   会话文件：目录、ID、跨进程锁、追加写、读取与校验
+    session_history.py 记录 → 模型 messages + 给人看的对话（纯内存投影）
     subagents.py       子 agent：记录、线程、等待、关闭、报告拼装
     plan.py            计划状态：存和校验（PlanManager）
     plan_context.py    把最新清单拼进 system（with_plan_context）
+    skills.py          本地 Skill：扫描、校验、快照、按需加载（SkillManager）
+    skill_context.py   把 Skill 目录拼进 system（with_skill_context）
+    hooks.py           生命周期钩子：session_start / session_end
+    render.py          回答的 markdown 渲染：rich 可用就排版，否则纯文本兜底
+    permissions.py     审批：三档模式 + 边界 + 记忆（不 print、不 input）
     tools/base.py      公共件：路径、文本读写、参数兜底、共享常量（不 import 任何东西）
     tools/tool.py      花名册 + dispatch（不认识任何具体工具）
     tools/__init__.py  装配：装哪几个工具、按什么顺序（唯一能改顺序的地方）
@@ -32,6 +43,9 @@
 工具清单在模块加载时装一次，之后不再改。这样每次请求发出去的工具说明都一样，
 模型服务端的前缀缓存才认得出来；要改顺序或改说明，等于让前缀失效，得当成一次
 有代价的变更来做。
+
+Skill 目录不属于工具清单：它每轮刷新，拼在 system 末尾（见 skill_context.py），
+所以历史仍然只追加。
 """
 
 from __future__ import annotations
@@ -41,21 +55,26 @@ import json
 import sys
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import __version__, agent_loop
+from . import __version__, agent_loop, session_history, session_store
 from .hooks import SESSION_END, SESSION_START, Hooks
 from .model import Model, load_config
 from .permissions import Permissions
 from .plan import PlanManager, format_plan
 from .plan_context import with_plan_context
-from .render import render_markdown, rich_available
+from .render import clip_output, render_markdown, rich_available
+from .session_history import History
 from .session_report import SessionStats, make_session_report_hook
+from .session_store import SessionError, SessionLog, SessionStore
+from .skill_context import with_skill_context
+from .skills import Catalog, SkillManager
 from .subagents import MAX_CONCURRENT, SubAgentManager, format_reports
-from .tools import TOOL_SCHEMAS, bind_agents, dispatch, update_plan
+from .tools import TOOL_SCHEMAS, bind_agents, dispatch, load_skill, update_plan
 
-MAX_STEPS = 8  # 一回合最多 8 次模型请求：stop_reason 不是 tool_use 就停
+MAX_STEPS = 12  # 一回合最多 12 次模型请求：stop_reason 不是 tool_use 就停
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +127,8 @@ def system_prompt() -> str:
    list_agents 看现在都有谁、什么状态。
 10. 一回合结束时还在跑的子 agent 会被自动等完，报告交回给你写最终答复；
     报告没到之前，别把它该查的结论当成已经查清。
+11. 系统提示末尾会列出本地 Skill 的名字和简介。用户点名某个 Skill、或者任务和它的简介
+    相符时，先用 load_skill 读出正文再照着做；正文里的相对路径以返回的 Skill 目录为起点。
 """
 
 
@@ -118,14 +139,22 @@ def system_prompt() -> str:
 
 @dataclass
 class Session:
-    """入口装配好之后，主循环和子 agent 管理器拿的是同一份东西。"""
+    """入口装配好之后，主循环和子 agent 管理器拿的是同一份东西。
+
+    store / record 是会话落盘那条线：record 是当前打开的会话文件（持锁），
+    切到新会话或恢复时换一个；store 负责建和开。没有可写目录时两者都是 None，
+    对话照常进行，只是不保存。
+    """
 
     config: dict[str, str]
     model: Model
     permissions: Permissions
     plan: PlanManager
+    skills: SkillManager
     subagents: SubAgentManager
     stats: SessionStats
+    store: SessionStore | None = None
+    record: SessionLog | None = None
 
     def request(
         self,
@@ -138,6 +167,31 @@ class Session:
         data = self.model.call(messages, system, tools)
         self.stats.record_usage(data.get("usage"))
         return data
+
+
+class SessionRecorder:
+    """把一轮里发生的事写进会话文件。
+
+    agent_loop 只认 message / tool_start / tool_result 三个方法；
+    恢复标记和结束状态由入口自己写。写失败抛 SessionError，循环就此停下——
+    异常由 run_turn 收尾（保留已写下的部分，补上结束标记）。
+    """
+
+    def __init__(self, log: SessionLog, turn: int) -> None:
+        self.log = log
+        self.turn = turn
+
+    def message(self, message: dict[str, Any], *, internal: str | None = None) -> None:
+        self.log.append(session_store.message_record(self.turn, message, internal=internal))
+
+    def tool_start(self, call: dict[str, Any]) -> None:
+        self.log.append(session_store.tool_start_record(self.turn, call))
+
+    def tool_result(self, result: dict[str, Any]) -> None:
+        self.log.append(session_store.tool_result_record(self.turn, result))
+
+    def end(self, outcome: str) -> None:
+        self.log.append(session_store.turn_end_record(self.turn, outcome))
 
 
 # ---------------------------------------------------------------------------
@@ -183,10 +237,207 @@ def _prompt() -> str:
 
 
 def _print_header(session: Session) -> None:
+    identifier = f"  ·  会话 {session.record.id}" if session.record is not None else ""
     _line(
         f"● {session.config['model']}  ·  {session.config['base_url']}"
-        f"  ·  {session.permissions.mode}"
+        f"  ·  {session.permissions.mode}{identifier}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 会话文件：建、开、恢复、写回恢复标记、把历史打印出来
+# ---------------------------------------------------------------------------
+
+OUTCOME_LABEL = {
+    "completed": "完成",
+    "incomplete": "未完成",
+    "interrupted": "已中断",
+    session_history.OUTCOME_UNFINISHED: "未完成",
+}
+
+
+def _start_new_session(session: Session) -> tuple[bool, str]:
+    """建一条新会话并切过去；失败保留当前会话（不静默换个地方写）。
+
+    返回 (是否成功, 失败原因)。不打印：启动和 /new 各有各的说法。
+    """
+    if session.store is None:
+        return False, "没有可用的会话目录"
+    try:
+        log = session.store.create(model=session.config.get("model", ""))
+    except SessionError as error:
+        return False, str(error)
+    old = session.record
+    session.record = log
+    if old is not None:
+        old.close()
+    return True, ""
+
+
+def _open_history(session: Session, session_id: str) -> History | None:
+    """打开指定会话并重建历史。成功才切换（先拿到新锁，再关旧锁）；失败不动当前会话。"""
+    if session.store is None:
+        _line("✗ 没有可用的会话目录，恢复不了会话", sys.stderr)
+        return None
+    if session.record is not None and session.record.id == session_id:
+        _line("（这就是当前会话，不用恢复）")
+        return None
+    try:
+        log = session.store.open(session_id)
+    except SessionError as error:
+        _line(f"✗ {error}", sys.stderr)
+        return None
+    try:
+        tail_warning = ""
+        if log.repaired_tail:
+            tail_warning = (
+                f"会话文件末尾原来有一行不完整，已隔离到 {log.path.name}.broken-tail 并忽略。"
+            )
+        history = session_history.rebuild(log.read(), tail_warning=tail_warning)
+    except SessionError as error:
+        log.close()
+        _line(f"✗ {error}", sys.stderr)
+        return None
+    old = session.record
+    session.record = log
+    if old is not None:
+        old.close()
+    return history
+
+
+def _resume_into(session: Session, messages: list[dict[str, Any]], session_id: str) -> bool:
+    """恢复一条会话：换掉 messages、清空计划和子 agent，先显示历史再等用户输入。"""
+    history = _open_history(session, session_id)
+    if history is None:
+        return False
+    messages[:] = history.messages
+    session.plan.reset()
+    session.subagents.reset()
+    _print_history(history, session.record.path if session.record is not None else None)
+    for warning in history.warnings:
+        _line(warning, sys.stderr)
+    _persist_recovery(session.record, history)
+    _line()
+    return True
+
+
+def _write_recovery(log: SessionLog, history: History) -> None:
+    """把“这一轮是中断结束的”写回文件：合成结果的状态 + turn_end(interrupted)。
+
+    只写一次：下次恢复看到 turn_end 就不会再写，历史也不会变。
+    状态照抄恢复时推导出来的那份，不把“未知”升级成“已执行／未执行”的事实。
+    """
+    turn = history.unfinished_turn
+    if turn is None:
+        return
+    # 只补写还没记过的状态：如果上次写 recovery 成功、写 turn_end 失败，
+    # 这次重试只补结束标记，不能把同一个调用再标一遍（那会被当成结构损坏）。
+    states = [
+        (call.tool_use_id, call.state)
+        for call in history.synthetic
+        if call.turn == turn and not call.recorded
+    ]
+    if states:
+        log.append(session_store.recovery_record(turn, states))
+    log.append(session_store.turn_end_record(turn, "interrupted"))
+
+
+def _persist_recovery(log: SessionLog | None, history: History) -> None:
+    if log is None or history.unfinished_turn is None:
+        return
+    try:
+        _write_recovery(log, history)
+    except SessionError as error:
+        _line(f"✗ 写不回恢复标记：{error}", sys.stderr)
+        return
+    _line("（未完成那一轮的恢复标记已写回会话文件：再次恢复结果相同，不会重复执行工具）")
+
+
+def _print_history(history: History, path: Path | None = None) -> None:
+    """把恢复出来的完整对话打印一遍；thinking 和内部提示不打印。"""
+    identifier = str(history.header.get("id") or "?")
+    created = _short_time(str(history.header.get("created_at") or ""))
+    _line(f"● 恢复会话 {identifier} · {len(history.turns)} 轮 · 创建于 {created}")
+    if path is not None:
+        _line(f"（完整记录：{path}）")
+    _line()
+    if not history.turns:
+        _line("（这个会话还没有内容）")
+        return
+    for view in history.turns:
+        _line(f"── 第 {view.turn} 轮 · {OUTCOME_LABEL.get(view.outcome, view.outcome)} ──")
+        _line()
+        for item in view.items:
+            _print_history_item(item)
+
+
+def _print_history_item(item: session_history.DisplayItem) -> None:
+    if item.kind == "user":
+        _line(f"› {item.text}")
+        _line()
+    elif item.kind == "internal":
+        label = {"synthesize": "综合", "conclude": "收尾"}.get(item.name, "内部")
+        _line(f"（内部：{label}请求，页面上不展开，恢复模型上下文时保留）")
+        _line()
+    elif item.kind == "text":
+        _render(item.text)
+        _line()
+    elif item.kind == "call":
+        _line(f"→ {_describe_call({'name': item.name, 'input': item.args})}")
+    elif item.kind == "result":
+        mark = "失败" if item.is_error else "ok"
+        _line(f"← {mark} · {len(item.text)} 字符")
+        for output_line in clip_output(item.text).splitlines():
+            _line(f"  {output_line}")
+        _line()
+    elif item.kind == "status":
+        detail = session_history.STATUS_TEXT.get(item.state, item.state)
+        _line(f"← {item.name} · {detail}", sys.stderr)
+    elif item.kind == "compact":
+        if item.state == "effective":
+            _line("── 压缩快照（已生效：下面的模型上下文从这份快照重建）──")
+        else:
+            _line("── 压缩快照（未提交：恢复时没有采用）──")
+        _line()
+
+
+def _short_time(value: str) -> str:
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return (value or "")[:16]
+
+
+def _print_sessions(session: Session) -> None:
+    if session.store is None:
+        _line("（没有可用的会话目录）")
+        return
+    summaries = session.store.list()
+    if not summaries:
+        _line("（当前工作目录还没有会话；直接输入任务就会新建一条）")
+        _line()
+        return
+    for summary in summaries:
+        current = "*" if session.record is not None and summary.id == session.record.id else " "
+        status = "有问题" if summary.problem else ("未完成" if summary.unfinished else "完成")
+        prompt = summary.first_prompt or "（还没有提问）"
+        _line(
+            f" {current} {summary.id}  {_short_time(summary.created_at)}"
+            f"  {summary.turns} 轮  {status}  {prompt}"
+        )
+        if summary.problem:
+            _line(f"     ! {summary.problem}", sys.stderr)
+    _line("（/resume <id> 打开其中一条；只列当前工作目录下的会话）")
+    _line()
+
+
+def _print_saved_session(session: Session) -> None:
+    log = session.record
+    if log is None:
+        return
+    _line()
+    _line(f"（会话 ID：{log.id}）")
+    _line(f"（接着聊：python -m carrycode --resume {log.id}）")
 
 
 # ---------------------------------------------------------------------------
@@ -197,28 +448,84 @@ def _print_header(session: Session) -> None:
 def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int:
     """把一条任务追加进历史再跑，跑完做回合收尾。
 
-    中断或请求出错时，把这一轮追加的消息全撤掉：历史停在上一轮结束的位置，
-    既不会留下「user 发了、assistant 没回」，也不会留下只调了工具没回结果的半截。
-    同时给这一轮起的子 agent 发关闭请求——只请求，不等，别把中断卡在在途请求上。
+    开跑之前先刷新 Skill 目录：主 agent 的 system 和这一轮起的子 agent 用同一份
+    快照（子 agent 那份是白名单视图），所以本轮不会出现"主 agent 看得见、子 agent
+    看不见"这种错位。
 
+    落盘顺序：用户提问先写进会话文件，写成功才发请求；之后 assistant 消息、每个
+    tool_start / tool_result 边走边写。任何一次写失败都立刻停下，不让界面上的东西
+    被误认为一定存住了。
+
+    中断或请求出错时不再整轮丢弃：已经写下的部分留着，缺结果的工具补一条合成占位，
+    再写 turn_end(interrupted)。内存里的 messages 直接从磁盘重建，所以“现场继续”
+    和“下次恢复”看到的是同一份历史。没有会话文件（写不进去）时退回整轮回滚，
+    因为没有恢复依据，留着半截历史只会让下一次请求失败。
+
+    同时给这一轮起的子 agent 发关闭请求——只请求，不等，别把中断卡在在途请求上。
     计划不跟着回退：它不属于历史，被中断的那一轮里 update_plan 做过的改动留着，
     下一轮请求照样会把最新清单带上。
     """
     session.stats.turns += 1
     turn = session.subagents.begin_turn()
+    catalog = session.skills.refresh()
+    session.subagents.set_catalog(catalog)
+
+    log = session.record
+    recorder = SessionRecorder(log, log.begin_turn()) if log is not None else None
+    user_message = session_history.text_message("user", task)
+
     mark = len(messages)
-    messages.append({"role": "user", "content": [{"type": "text", "text": task}]})
     try:
-        outcome, held = _main_steps(messages, session, turn)
-        return _wrap_up(messages, session, turn, outcome, held)
+        # 先写用户提问：写不进去就不发请求，界面上没出现的东西也不算发生过。
+        if recorder is not None:
+            recorder.message(user_message)
+        session_history.append_message(messages, user_message)
+        outcome, held = _main_steps(messages, session, turn, catalog, recorder)
+        code = _wrap_up(messages, session, turn, outcome, held, recorder)
+        if recorder is not None:
+            # 撞到步数上限的轮次哪怕收尾成功，也只算“消息完整、任务没做完”。
+            finished = code == 0 and not outcome.exhausted
+            recorder.end("completed" if finished else "incomplete")
+        return code
     except BaseException:
-        del messages[mark:]
+        _abort_turn(messages, session, mark)
         session.subagents.request_close_turn(turn)
         raise
 
 
+def _abort_turn(
+    messages: list[dict[str, Any]],
+    session: Session,
+    mark: int,
+) -> None:
+    """中断/出错后把内存对齐到磁盘，并把这一轮标记成中断结束。
+
+    读不出文件就什么都不动（别把原始错误盖掉）；写不进恢复标记也一样——
+    原始异常还在往上抛，用户会看到那条。
+    """
+    log = session.record
+    if log is None:
+        del messages[mark:]
+        return
+    try:
+        history = session_history.rebuild(log.read())
+    except SessionError:
+        return
+    messages[:] = history.messages
+    if history.unfinished_turn is None:
+        return
+    try:
+        _write_recovery(log, history)
+    except SessionError:
+        pass
+
+
 def _main_steps(
-    messages: list[dict[str, Any]], session: Session, turn: int
+    messages: list[dict[str, Any]],
+    session: Session,
+    turn: int,
+    catalog: Catalog,
+    recorder: SessionRecorder | None = None,
 ) -> tuple[agent_loop.Outcome, list[str]]:
     """主 agent 的常规回合：跑到模型收尾，或者用满 MAX_STEPS。
 
@@ -229,8 +536,10 @@ def _main_steps(
     held: list[str] = []
 
     def system(step: int) -> str:
-        # 每次请求前都从 plan 读一份新快照；只有这一轮的第一份请求带 hint
-        return with_plan_context(base, session.plan, hint=step == 0)
+        # 每次请求前都从 plan 读一份新快照，只有这一轮的第一份请求带 hint；
+        # Skill 目录用本回合开头那一份，同一轮里不换。
+        with_plan = with_plan_context(base, session.plan, hint=step == 0)
+        return with_skill_context(with_plan, catalog)
 
     def on_text(text: str, final: bool) -> None:
         if final and session.subagents.has_pending(turn):
@@ -257,6 +566,7 @@ def _main_steps(
         max_steps=MAX_STEPS,
         on_text=on_text,
         on_tools_done=_line,
+        record=recorder,
     )
     return outcome, held
 
@@ -267,15 +577,30 @@ def _wrap_up(
     turn: int,
     outcome: agent_loop.Outcome,
     held: list[str],
+    recorder: SessionRecorder | None = None,
 ) -> int:
     """回合收尾：收子 agent 的报告，必要时再请求一次综合。
 
     - 正常收尾、还有没交付的报告：等 worker 全停 → 报告注入历史 → 综合 → 发最终答复；
     - 用满步数、还有没交付的报告：额外给一次综合请求（同样不带工具）；
-    - 综合没成：把原始报告摆出来，明说这一回合没完成，不假装综合成功；
+    - 用满步数、没有报告可收：再要一次不带工具的收尾请求，把已经查到的东西说完；
+    - 综合/收尾没成：把原始报告摆出来，明说这一回合没完成，不假装综合成功；
     - 其它失败：等 worker 停、把报告摆出来，再报失败原因。
+
+    综合和收尾请求本身也进会话文件（record），但只在它们真的留在历史里时写。
     """
     if not session.subagents.has_pending(turn):
+        if outcome.exhausted:
+            answer = _conclude_turn(messages, session, recorder)
+            if answer:
+                _show_held(held)
+                _line(
+                    f"（到 {MAX_STEPS} 步上限，工具已经收起；"
+                    "下面是基于已经做完的部分）",
+                    sys.stderr,
+                )
+                _render(answer)
+                return 0
         _show_held(held)
         if outcome.problem:
             _line(outcome.problem, sys.stderr)
@@ -296,7 +621,11 @@ def _wrap_up(
                 request=session.request,
                 system=with_plan_context(system_prompt(), session.plan),
                 report_text=report_text,
+                record=recorder,
             )
+        except SessionError:
+            # 保存失败要走 run_turn 的中断路径；不能当成“综合请求失败”吞掉
+            raise
         except RuntimeError as error:
             _show_unfinished(held, report_text, f"综合请求失败：{error}")
             return 1
@@ -315,6 +644,29 @@ def _show_held(held: list[str]) -> None:
     for text in held:
         _render(text)
         _line()
+
+
+def _conclude_turn(
+    messages: list[dict[str, Any]],
+    session: Session,
+    recorder: SessionRecorder | None = None,
+) -> str:
+    """步数用完、又没有子 agent 报告要收：再要一次不带工具的结论。
+
+    请求失败或没拿到有效文本就返回空字符串，调用方照旧报"没跑完"。
+    """
+    try:
+        return agent_loop.conclude(
+            messages,
+            request=session.request,
+            system=with_plan_context(system_prompt(), session.plan),
+            record=recorder,
+        )
+    except SessionError:
+        raise  # 保存失败不在这里吞：交给 run_turn 收尾
+    except RuntimeError as error:  # 收尾失败不该比"没结论"更糟
+        _line(f"✗ 收尾请求失败：{error}", sys.stderr)
+        return ""
 
 
 def _show_unfinished(held: list[str], report_text: str, problem: str) -> None:
@@ -336,12 +688,16 @@ def _show_unfinished(held: list[str], report_text: str, problem: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run(task: str, session: Session) -> int:
+def run(task: str, session: Session, messages: list[dict[str, Any]] | None = None) -> int:
     """一次性：跑完就退出（退出码 0 完成 / 1 没跑完）。"""
-    return run_turn([], task, session)
+    return run_turn(messages if messages is not None else [], task, session)
 
 
-def repl(session: Session) -> int:
+def repl(
+    session: Session,
+    messages: list[dict[str, Any]] | None = None,
+    history: History | None = None,
+) -> int:
     """对话框：一行一条任务，历史一直留着，所以上下文能接着聊。
 
     历史是往下追加的，前面几轮的请求开头原样不动，
@@ -350,10 +706,20 @@ def repl(session: Session) -> int:
     计划跟这一场会话绑在一起：/new 换新对话时一起清空；
     界面要显示进度就读 plan 的快照，不要去聊天记录里找。
     子 agent 也属于这一场会话：/new 前先把它们关干净，再清记录。
+
+    history 不为空表示这是 --resume 进来的：先显示恢复出来的对话和中断提示，
+    再把恢复标记写回文件，然后等用户输入。恢复本身不发请求、不执行工具。
     """
-    messages: list[dict[str, Any]] = []
+    if messages is None:
+        messages = []
 
     _print_header(session)
+    if history is not None:
+        _print_history(history, session.record.path if session.record is not None else None)
+        for warning in history.warnings:
+            _line(warning, sys.stderr)
+        _persist_recovery(session.record, history)
+        _line()
     _line("输入任务回车发送；/help 看命令，/exit 退出。")
     _line()
 
@@ -372,30 +738,59 @@ def repl(session: Session) -> int:
         if line in {"/exit", "/quit"}:
             return 0
         if line == "/help":
-            _line("  /help   这条帮助")
-            _line("  /plan   看当前计划（只读）")
-            _line("  /new    清空历史、计划和子 agent，开一段新对话（上下文从头来）")
-            _line("  /exit   退出（Ctrl-D 也行）")
-            _line(f"  其它输入都当任务发给模型；每轮最多 {MAX_STEPS} 次模型请求，Ctrl-C 中断当前轮。")
+            _line("  /help       这条帮助")
+            _line("  /plan       看当前计划（只读）")
+            _line("  /sessions   列出当前工作目录下的会话（ID、时间、第一个问题）")
+            _line("  /resume ID  恢复一条会话：显示历史，接着往下聊")
+            _line("  /new        开一段新会话（历史和计划清空，旧记录保留）")
+            _line("  /exit       退出（Ctrl-D 也行）")
+            _line(f"  其它输入都当任务发给模型；每轮最多 {MAX_STEPS} 次模型请求，用满后再要一次收尾。")
             _line(f"  子 agent 由模型自己用 spawn_agent 派，只读，最多 {MAX_CONCURRENT} 个同时跑。")
+            _line("  本地 Skill 放在 .carrycode/skills/<名字>/SKILL.md，模型用 load_skill 按需读正文。")
+            _line("  每一轮都会写进会话文件；退出时会打印恢复用的 ID。")
             _line()
             continue
         if line == "/plan":
             _line(format_plan(session.plan.snapshot()))
             _line()
             continue
+        if line == "/sessions":
+            _print_sessions(session)
+            continue
+        if line == "/resume" or line.startswith("/resume "):
+            parts = line.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                _line("用法：/resume <会话 ID>（先用 /sessions 看有哪些）")
+                _line()
+                continue
+            _resume_into(session, messages, parts[1].strip())
+            continue
         if line == "/new":
+            started, problem = _start_new_session(session)
             session.subagents.reset()
             messages.clear()
             session.plan.reset()
-            _line("（历史和计划都已清空，还在跑的子 agent 也关掉了，接着输入任务）")
+            if started and session.record is not None:
+                _line(
+                    f"（已开新会话 {session.record.id}：历史和计划都已清空，"
+                    "还在跑的子 agent 也关掉了；旧会话的记录还在，接着输入任务）"
+                )
+            else:
+                _line(
+                    "（历史和计划已清空，还在跑的子 agent 也关掉了；"
+                    f"但新会话没建起来（{problem}），这次的对话不会保存）"
+                )
             _line()
             continue
 
         try:
             run_turn(messages, line, session)
         except KeyboardInterrupt:
-            _line("（已中断这一轮，历史回到中断前）", sys.stderr)
+            _line(
+                "（已中断这一轮；已经执行的部分留在会话里，"
+                "接着输入会带上它们，退出后也能恢复）",
+                sys.stderr,
+            )
         except RuntimeError as error:
             _line(f"✗ {error}", sys.stderr)
         _line()
@@ -409,10 +804,15 @@ def repl(session: Session) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="carrycode",
-        description="CarryCode - 最小 agent loop：11 个工具，带对话框",
+        description="CarryCode - 最小 agent loop：12 个工具，带对话框",
     )
     parser.add_argument("prompt", nargs="*", help="要交给模型的任务；不写就进对话框")
     parser.add_argument("--version", action="store_true", help="打印版本")
+    parser.add_argument(
+        "--resume",
+        metavar="ID",
+        help="恢复指定会话（ID 在 /sessions 里看）；不给任务就进对话框接着聊",
+    )
     parser.add_argument("--yes", action="store_true", help="常规审批不问，直接执行（风险自负）")
     parser.add_argument("--readonly", action="store_true", help="只读：写和执行一律拒绝")
     parser.add_argument("--allow-outside", action="store_true", help="放开工作区边界（写和读都放）")
@@ -451,16 +851,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     mode = "readonly" if args.readonly else ("auto" if args.yes else "ask")
+
+    # Skill 先装配：审批要拿它的两个根目录当只读范围，子 agent 要拿这一轮的快照。
+    # 目录只活在内存里，每轮开跑前 refresh 一次（见 run_turn）。
+    skills = SkillManager(workspace=Path.cwd(), emit=_line)
+    load_skill.bind(skills.load)
+
     permissions = Permissions(
         mode=mode,
         asker=_ask_permission,
         workspace=Path.cwd(),
         allow_outside=args.allow_outside,
+        read_roots=skills.roots,
     )
 
     # 一场会话一个计划：agent loop、update_plan 工具、/plan 共用这一个实例，
-    # 谁也不另外存一份。它只活在内存里，新会话从空清单开始。
-    # 以后加 --resume 时只恢复 messages，不恢复计划（产品文档 S2 的决定）。
+    # 谁也不另外存一份。它只活在内存里，新会话从空清单开始；
+    # 恢复会话时也只恢复 messages，计划从空清单重新开始（产品文档 S2 的决定）。
     plan = PlanManager()
     update_plan.bind(plan)
 
@@ -476,13 +883,16 @@ def main(argv: list[str] | None = None) -> int:
         emit=_line,
     )
     bind_agents(subagents)
+    store = SessionStore(workspace=Path.cwd())
     session = Session(
         config=config,
         model=model,
         permissions=permissions,
         plan=plan,
+        skills=skills,
         subagents=subagents,
         stats=stats,
+        store=store,
     )
 
     hooks = Hooks()
@@ -495,19 +905,39 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr,
         )
 
+    # 会话文件先准备好：--resume 打开指定的那条，否则直接开一条新的。
+    # 开不出来就退化成“只在内存里聊”，并明确告诉用户这次不会保存。
+    messages: list[dict[str, Any]] = []
+    history: History | None = None
+    if args.resume:
+        history = _open_history(session, args.resume)
+        if history is None:
+            return 2
+        messages = history.messages
+    else:
+        started, problem = _start_new_session(session)
+        if not started:
+            _line(f"（本次对话不会保存：{problem}）", sys.stderr)
+
     try:
         if not task:
             # 没给任务就进对话框
             try:
-                return repl(session)
+                return repl(session, messages, history)
             except KeyboardInterrupt:
                 _line()
                 return 0
 
         _print_header(session)
         _line()
+        if history is not None:
+            _print_history(history, session.record.path if session.record is not None else None)
+            for warning in history.warnings:
+                _line(warning, sys.stderr)
+            _persist_recovery(session.record, history)
+            _line()
         try:
-            return run(task, session)
+            return run(task, session, messages)
         except KeyboardInterrupt:
             _line("（已中断）", sys.stderr)
             return 130
@@ -517,6 +947,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         # 先收子 agent，再出报告：报告里的请求数把子 agent 的也算进去。
         # 正常退出、Ctrl-C、请求失败都算会话结束，报告只出一次，放在这里最省心。
+        _print_saved_session(session)
+        if session.record is not None:
+            session.record.close()  # 正常退出释放写锁；进程被杀时由操作系统释放
         _shutdown(session)
         hooks.emit(SESSION_END, stats=stats)
 

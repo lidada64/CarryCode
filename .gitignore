@@ -20,7 +20,10 @@ dist/
 # 本地数据（会话按设计放 ~/.carrycode/，这里只是兜底）
 sessions/
 *.jsonl
+*.jsonl.broken-tail
 *.log
+# 演示脚本产生的会话、工作区和种子文件
+.demo/
 # 测试用的临时目录（建在仓库内，避免沙箱拒绝写工作区外的 .env）
 tests/.tmp/
 

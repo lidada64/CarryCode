@@ -25,9 +25,10 @@ worker 复用主 agent 的 agent_loop 和同一份 Model（也就共用一把请
 
 审批：
 
-    worker 拿的是另一份 Permissions（asker=None）。读工作区里的文件不问；
-    需要问的（比如读工作区外面）一律拒——后台线程不该抢终端的输入。
-    白名单在 schema 和执行层各拦一次：模型伪造别的工具名也进不了 dispatch。
+    worker 拿的是另一份 Permissions（asker=None）。读工作区里的文件和 Skill 根目录
+    不问；需要问的（比如读别的工作区外路径）一律拒——后台线程不该抢终端的输入。
+    白名单在 schema 和执行层各拦一次：模型伪造别的工具名也进不了 dispatch；
+    load_skill 走单独一条路，只认这一轮的白名单视图。
 """
 
 from __future__ import annotations
@@ -38,16 +39,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import agent_loop
+from . import agent_loop, skills
 from .permissions import Permissions
-from .tools import TOOLS, dispatch
+from .skill_context import with_worker_skill_context
+from .tools import TOOLS, dispatch, load_skill
+from .tools.base import truncate_output
 
 MAX_CONCURRENT = 3  # 同时最多几个 worker
 WORKER_MAX_STEPS = 20  # 一个 worker 最多几次模型请求（参照 MiniCode）
 
-# worker 能用的工具：schema 里只发这三个，执行层再拦一次
+# worker 直接交给 dispatch 的只读工具。load_skill 单列一条：
+# 它要用这一轮的白名单视图，不能用主 agent 的 loader。
 WORKER_TOOL_NAMES = ("read_file", "glob", "grep")
-WORKER_SCHEMAS = [{"name": name, **TOOLS[name]["schema"]} for name in WORKER_TOOL_NAMES]
+WORKER_SKILL_TOOL = load_skill.NAME
+
+# 子 agent 能加载的 Skill：和工具白名单一样，是一张手写的名单。
+# 名字不存在不算错，启动不会失败，只记一条诊断（见 set_catalog）。
+WORKER_SKILL_NAMES = ("repo-orientation",)
+
+WORKER_SCHEMAS = [
+    {"name": name, **TOOLS[name]["schema"]} for name in WORKER_TOOL_NAMES
+] + [{"name": WORKER_SKILL_TOOL, **TOOLS[WORKER_SKILL_TOOL]["schema"]}]
 
 STATUS_RUNNING = "running"
 STATUS_COMPLETED = "completed"
@@ -64,20 +76,25 @@ STATUS_LABELS = {
 DEFAULT_WAIT_MS = 30_000
 
 
-def worker_system(workspace: str) -> str:
-    """worker 的 system：只读、只干交给它的那一件事、最后交一份带证据的报告。"""
-    return f"""你是 CarryCode 派出的只读子 agent，只做调查，不改代码。
+def worker_system(workspace: str, catalog: skills.Catalog | None = None) -> str:
+    """worker 的 system：只读、只干交给它的那一件事、最后交一份带证据的报告。
+
+    catalog 是这一轮的白名单视图：只写名字和简介，正文由 load_skill 按需读。
+    """
+    prompt = f"""你是 CarryCode 派出的只读子 agent，只做调查，不改代码。
 
 当前环境：
 - 工作区：{workspace}
 
 规则：
 1. 只查用户消息里交给你的那一件事，不要顺手扩大范围。
-2. 只能用 read_file、glob、grep 拿证据；调不了 bash，也改不了文件、起不了别的子 agent。
+2. 只能用 read_file、glob、grep 和 load_skill 拿证据；调不了 bash，也改不了文件、起不了别的子 agent。
 3. 结论要落到证据上：写清文件路径、行号，必要时带上原文片段。
 4. 最后给一份简短报告：结论、证据（路径:行号）、还没搞清的地方。
 5. 不要说改过任何文件——改代码是主 agent 的事。用中文写。
 """
+    view = catalog if catalog is not None else skills.Catalog()
+    return with_worker_skill_context(prompt, view)
 
 
 @dataclass
@@ -87,6 +104,7 @@ class _Record:
     agent_id: str
     task: str
     turn: int
+    catalog: skills.Catalog = field(default_factory=skills.Catalog)
     status: str = STATUS_RUNNING
     result: str = ""
     error: str = ""
@@ -119,6 +137,8 @@ class SubAgentManager:
         self._records: dict[str, _Record] = {}
         self._next_id = 0
         self._turn = 0
+        self._worker_catalog = skills.worker_catalog(skills.Catalog(), WORKER_SKILL_NAMES)
+        self._reported_missing: set[str] = set()
 
     # ------------------------------------------------------------------
     # 回合：记录按「哪个主回合创建」归档，收尾时只交付本回合的
@@ -129,6 +149,24 @@ class SubAgentManager:
         with self._lock:
             self._turn += 1
             return self._turn
+
+    def set_catalog(self, catalog: skills.Catalog) -> None:
+        """主 agent 这一轮刷新完目录后调用：本轮 worker 用同一份快照（白名单视图）。
+
+        白名单里不存在的名字只报一次：默认名单是 repo-orientation，大多数项目
+        没有它，不该每一轮都刷一行诊断。
+        """
+        worker_catalog = skills.worker_catalog(catalog, WORKER_SKILL_NAMES)
+        with self._lock:
+            self._worker_catalog = worker_catalog
+            fresh = [
+                problem
+                for problem in worker_catalog.problems
+                if problem not in self._reported_missing
+            ]
+            self._reported_missing.update(fresh)
+        for problem in fresh:
+            self._emit(f"⚠ Skill：{problem}")
 
     # ------------------------------------------------------------------
     # 给工具用的四个动作
@@ -151,6 +189,7 @@ class SubAgentManager:
                 agent_id=f"agent_{self._next_id}",
                 task=task,
                 turn=self._turn,
+                catalog=self._worker_catalog,
             )
             self._records[record.agent_id] = record
             snapshot = self._public(record)
@@ -277,7 +316,7 @@ class SubAgentManager:
 
     def _run(self, record: _Record) -> None:
         try:
-            prompt = worker_system(self._workspace)
+            prompt = worker_system(self._workspace, record.catalog)
             messages: list[dict[str, Any]] = [
                 {"role": "user", "content": [{"type": "text", "text": record.task}]}
             ]
@@ -286,7 +325,7 @@ class SubAgentManager:
                 request=lambda msgs, system, tools: self._request(record, msgs, system, tools),
                 system=lambda step: prompt,
                 tools=WORKER_SCHEMAS,
-                execute=self._execute,
+                execute=lambda call: self._execute(record, call),
                 max_steps=self._max_steps,
                 cancel=record.cancel,
             )
@@ -317,22 +356,51 @@ class SubAgentManager:
             self._stats.record_usage(data.get("usage"))
         return data
 
-    def _execute(self, call: dict[str, Any]) -> dict[str, Any]:
+    def _execute(self, record: _Record, call: dict[str, Any]) -> dict[str, Any]:
         """执行层的白名单：模型伪造别的工具名，也到不了 dispatch。"""
         name = str(call.get("name") or "")
-        if name not in WORKER_TOOL_NAMES:
-            allowed = "、".join(WORKER_TOOL_NAMES)
-            result = {
-                "type": "tool_result",
-                "tool_use_id": call.get("id", ""),
-                "content": f"子 agent 只能用 {allowed}，不能用 {name or '这个工具'}。",
-                "is_error": True,
-            }
+        if name == WORKER_SKILL_TOOL:
+            result = self._load_skill(record, call)
+        elif name not in WORKER_TOOL_NAMES:
+            allowed = "、".join((*WORKER_TOOL_NAMES, WORKER_SKILL_TOOL))
+            result = _tool_result(
+                call, f"子 agent 只能用 {allowed}，不能用 {name or '这个工具'}。", True
+            )
         else:
             result = dispatch(call, self._permissions)
         if self._stats is not None:
             self._stats.record_tool(name, bool(result["is_error"]))
         return result
+
+    def _load_skill(self, record: _Record, call: dict[str, Any]) -> dict[str, Any]:
+        """worker 的 load_skill：只查这一轮的白名单视图，再重新读盘。
+
+        不走主 agent 的 loader：那是另一份目录（没有白名单），会绕开限制。
+        """
+        raw = call.get("input")
+        args = raw if isinstance(raw, dict) else {}
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return _tool_result(call, "缺少 name：要加载哪个 Skill？看 system 里的白名单。", True)
+
+        self._emit(f"→ {record.agent_id} load_skill：{name}")
+        # 和 dispatch 里一样，先过一遍审批：现在它恒放行，但规矩只留一处
+        decision = self._permissions.check(WORKER_SKILL_TOOL, args, TOOLS[WORKER_SKILL_TOOL])
+        if not decision.allowed:
+            self._emit(f"✗ {record.agent_id} Skill {name}：{decision.message}")
+            return _tool_result(call, decision.message, True)
+
+        try:
+            loaded = skills.load_skill(record.catalog, name)
+        except ValueError as error:
+            self._emit(f"✗ {record.agent_id} Skill {name}：{error}")
+            return _tool_result(call, str(error), True)
+
+        self._emit(
+            f"● {record.agent_id} Skill {loaded.skill.name}"
+            f"（{loaded.skill.source_label}）：正文 {len(loaded.body)} 字符"
+        )
+        return _tool_result(call, load_skill.render(loaded), False)
 
     def _finish(self, record: _Record, status: str, *, result: str = "", error: str = "") -> None:
         with self._lock:
@@ -419,6 +487,16 @@ def format_reports(records: list[dict[str, Any]]) -> str:
     return "\n\n".join(sections)
 
 
+def _tool_result(call: dict[str, Any], text: str, is_error: bool) -> dict[str, Any]:
+    """子 agent 直通路径的 tool_result：和 dispatch 一样压到上限内。"""
+    return {
+        "type": "tool_result",
+        "tool_use_id": call.get("id", ""),
+        "content": truncate_output(text),
+        "is_error": is_error,
+    }
+
+
 def _worker_permissions(permissions: Permissions) -> Permissions:
     """worker 的那一份：同样的模式和边界，但没有人可以问（asker=None）。"""
     return Permissions(
@@ -426,4 +504,5 @@ def _worker_permissions(permissions: Permissions) -> Permissions:
         asker=None,
         workspace=permissions.workspace,
         allow_outside=permissions.allow_outside,
+        read_roots=permissions.read_roots,
     )

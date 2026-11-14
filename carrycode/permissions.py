@@ -24,13 +24,16 @@
     7  没有 asker → 拒
     8  记忆命中 → 允许 / 拒
     9  问：y / a / N / d
+
+只读范围 = 工作区 + 配置的读根目录（Skill 根目录）。读根目录只放开"读"：
+往那里写仍然算写越界，执行命令也不受影响。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .tools.base import is_within, secret_path_reason
 from .tools.commands import first_word
@@ -90,6 +93,7 @@ class Permissions:
         emit: Callable[[Request], None] | None = None,
         workspace: Path | None = None,
         allow_outside: bool = False,
+        read_roots: Iterable[Path] = (),
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"不认识的模式：{mode}（允许：{'、'.join(MODES)}）")
@@ -100,6 +104,8 @@ class Permissions:
         self.allow_outside = allow_outside
         self._allowed: set[str] = set()
         self._denied: set[str] = set()
+        # 读根目录在构造时解析一次：符号链接的指向不会每一轮变一个答案
+        self.read_roots = tuple(self._resolve(str(root)) for root in read_roots)
 
     # ------------------------------------------------------------------
     # 主判定
@@ -128,12 +134,13 @@ class Permissions:
         if self.mode == "readonly" and risk != "read":
             return Decision(False, MSG_READONLY)
 
-        # 5. 必须问的两件事：不可逆、读越界（给了 allow_outside 就不算越界）
+        # 5. 必须问的两件事：不可逆、读越界（读根目录不算越界）
         if risk == "irreversible":
             return self._ask(
                 tool, args, risk, "要执行一条不可撤销的命令，允许吗？", lines, locked=True
             )
-        if outside and not self.allow_outside:
+        unreadable = [target for target in outside if not self._in_read_roots(target)]
+        if unreadable and not self.allow_outside:
             return self._ask(
                 tool, args, risk, "要读工作区以外的文件，允许吗？", lines, locked=True
             )
@@ -197,6 +204,10 @@ class Permissions:
             if isinstance(raw, str) and raw.strip():
                 result.append(self._resolve(raw))
         return result
+
+    def _in_read_roots(self, target: Path) -> bool:
+        """Skill 根目录之类：只放开“读”，不放开写和执行。"""
+        return any(is_within(root, target) for root in self.read_roots)
 
     def _resolve(self, raw: str) -> Path:
         target = Path(raw).expanduser()

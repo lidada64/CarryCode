@@ -61,6 +61,17 @@ def write_text(target: Path, text: str, crlf: bool) -> int:
     return len(data)
 
 
+def truncate_output(text: str) -> str:
+    """把一条工具结果压到上限内，并明确标出截掉多少字符。
+
+    dispatch 和子 agent 的直通路径共用这一把尺：两条路给模型的结果长度一致，
+    不会出现"同一个工具在子 agent 里更长"这种事。
+    """
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    return text[:MAX_OUTPUT_CHARS] + f"\n…[truncated {len(text) - MAX_OUTPUT_CHARS} chars]"
+
+
 # ---------------------------------------------------------------------------
 # 禁区：这几类文件里是凭据，读到就等于泄漏（内容会进模型上下文）
 #

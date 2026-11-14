@@ -19,10 +19,14 @@ from carrycode.permissions import Permissions
 from carrycode.plan import PlanManager
 from carrycode.plan_context import HINT_NO_PLAN
 from carrycode.session_report import SessionStats
+from carrycode.skills import SkillManager
 from carrycode.subagents import SubAgentManager
-from carrycode.tools import bind_agents, update_plan
+from carrycode.tools import bind_agents, load_skill, update_plan
 
 CONFIG = {"api_key": "test", "base_url": "https://example.invalid", "model": "test-model"}
+
+# 计划测试不关心 Skill：根目录指到不存在的路径，目录永远是空的
+NO_SKILLS = Path(__file__).resolve().parent / ".tmp" / "no-skills"
 
 
 def text_reply(text: str = "做完了") -> dict:
@@ -69,6 +73,11 @@ class SessionFixture(unittest.TestCase):
         permissions = Permissions(mode="auto", workspace=Path.cwd())
         plan = PlanManager()
         update_plan.bind(plan)
+        skills = SkillManager(
+            workspace=NO_SKILLS / "work",
+            home=NO_SKILLS / "home",
+        )
+        load_skill.bind(skills.load)
         subagents = SubAgentManager(
             model=model,
             permissions=permissions,
@@ -81,6 +90,7 @@ class SessionFixture(unittest.TestCase):
             model=model,
             permissions=permissions,
             plan=plan,
+            skills=skills,
             subagents=subagents,
             stats=stats,
         )
@@ -88,6 +98,7 @@ class SessionFixture(unittest.TestCase):
     def tearDown(self) -> None:
         update_plan.bind(None)
         bind_agents(None)
+        load_skill.bind(None)
 
     def run_turn(self, session, task: str = "做点事") -> tuple[int, list]:
         messages: list = []
@@ -162,7 +173,8 @@ class PlanLoopTest(SessionFixture):
         self.assertNotIn("当前计划", dumped)
         self.assertNotIn(HINT_NO_PLAN, dumped)
 
-    def test_plan_survives_a_rolled_back_turn(self):
+    def test_plan_survives_an_interrupted_turn_without_a_session_file(self):
+        """没有会话文件（写不进去）时退回整轮回滚：没有恢复依据，不能留半截历史。"""
         messages: list = []
         session = self.make_session(None)
 
@@ -179,7 +191,7 @@ class PlanLoopTest(SessionFixture):
             with self.assertRaises(RuntimeError):
                 cli.run_turn(messages, "做点事", session)
 
-        self.assertEqual(messages, [], "历史回到这一轮开始前")
+        self.assertEqual(messages, [], "没有会话文件时整轮回滚")
         self.assertEqual(len(session.plan.snapshot()), 1, "计划不属于历史，不回退")
 
 

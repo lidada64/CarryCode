@@ -63,3 +63,29 @@ def render_plain(text: str, stream: TextIO | None = None) -> None:
 def _strip_inline(line: str) -> str:
     line = _BOLD.sub(r"\1", line)
     return _CODE.sub(r"\1", line)
+
+
+# ---------------------------------------------------------------------------
+# 历史展示：工具结果原文可能很长，终端只放前几行，完整内容在会话文件里
+# ---------------------------------------------------------------------------
+
+CLIP_CHARS = 600
+CLIP_LINES = 8
+
+
+def clip_output(text: str, *, limit: int = CLIP_CHARS, lines: int = CLIP_LINES) -> str:
+    """把一段长输出截成终端放得下的样子。
+
+    只用于展示：会话文件里存的是完整原文，这里截掉的部分不写回任何地方。
+    没超长就原样返回，免得正常结果也被加一句“已截断”。
+    """
+    if not text:
+        return ""
+    source = text.splitlines()
+    truncated = len(source) > lines or len(text) > limit
+    if not truncated:
+        return text
+    body = "\n".join(source[:lines])
+    if len(body) > limit:
+        body = body[:limit]
+    return f"{body.rstrip()}\n…（已截断；完整原文 {len(text)} 字符，见会话文件）"

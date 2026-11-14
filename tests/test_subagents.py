@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from carrycode import __main__ as cli
 from carrycode import model as model_module
-from carrycode import subagents as subagents_module
+from carrycode import skills, subagents as subagents_module
 from carrycode.permissions import MSG_NO_TTY, Permissions
 from carrycode.plan import PlanManager
 from carrycode.session_report import SessionStats
@@ -33,9 +33,13 @@ from carrycode.subagents import (
     SubAgentManager,
     format_reports,
 )
-from carrycode.tools import TOOLS, bind_agents, update_plan
+from carrycode.skills import SkillManager
+from carrycode.tools import TOOLS, bind_agents, load_skill, update_plan
 
 CONFIG = {"api_key": "test", "base_url": "https://example.invalid", "model": "test-model"}
+
+# 这些测试不关心 Skill：根目录指到不存在的路径，目录永远是空的
+NO_SKILLS = Path(__file__).resolve().parent / ".tmp" / "no-skills"
 
 
 def text_reply(text: str) -> dict:
@@ -136,15 +140,60 @@ class ManagerFixture(unittest.TestCase):
 
 
 class WorkerToolsetTest(unittest.TestCase):
-    def test_worker_only_gets_the_three_read_only_tools(self):
+    def test_worker_gets_read_only_tools_plus_load_skill(self):
         self.assertEqual(WORKER_TOOL_NAMES, ("read_file", "glob", "grep"))
-        self.assertEqual([schema["name"] for schema in WORKER_SCHEMAS], list(WORKER_TOOL_NAMES))
+        self.assertEqual(
+            [schema["name"] for schema in WORKER_SCHEMAS],
+            [*WORKER_TOOL_NAMES, "load_skill"],
+        )
         for name in WORKER_TOOL_NAMES:
             self.assertEqual(TOOLS[name]["risk"], "read", f"{name} 不该进 worker 的清单")
+        self.assertEqual(TOOLS["load_skill"]["risk"], "read", "load_skill 也只能读")
 
     def test_management_tools_are_not_available_to_a_worker(self):
         for name in ("spawn_agent", "list_agents", "wait_agent", "close_agent"):
             self.assertNotIn(name, WORKER_TOOL_NAMES)
+
+
+class SkillWhitelistDiagnosticTest(ManagerFixture):
+    def test_missing_whitelist_name_is_reported_once(self):
+        manager = self.make_manager(FakeModel(scripted()))
+        manager.set_catalog(skills.Catalog())
+        manager.set_catalog(skills.Catalog())
+
+        lines = [line for line in self.events if "repo-orientation" in line]
+        self.assertEqual(len(lines), 1, "默认白名单里的名字缺失只该提醒一次")
+
+    def test_worker_sees_only_whitelisted_skills(self):
+        model = FakeModel(lambda messages, system, tools, cancel, index: text_reply("报告"))
+        manager = self.make_manager(model)
+        catalog = skills.Catalog(
+            (
+                skills.Skill(
+                    name="repo-orientation",
+                    description="项目级样例",
+                    root=Path.cwd(),
+                    directory=Path.cwd(),
+                    path=Path.cwd() / "SKILL.md",
+                    source=skills.PROJECT,
+                ),
+                skills.Skill(
+                    name="code-review",
+                    description="不给子 agent",
+                    root=Path.cwd(),
+                    directory=Path.cwd(),
+                    path=Path.cwd() / "SKILL.md",
+                    source=skills.PROJECT,
+                ),
+            )
+        )
+        manager.set_catalog(catalog)
+
+        record = manager.spawn("看一眼")
+        manager.wait([record["agent_id"]], 5_000)
+
+        self.assertIn("repo-orientation", model.calls[0]["system"])
+        self.assertNotIn("code-review", model.calls[0]["system"])
 
 
 class IsolationTest(ManagerFixture):
@@ -169,7 +218,7 @@ class IsolationTest(ManagerFixture):
             self.assertEqual(len(call["messages"]), 1, "每个 worker 只有自己那条任务")
             self.assertEqual(
                 [tool["name"] for tool in call["tools"]],
-                ["read_file", "glob", "grep"],
+                ["read_file", "glob", "grep", "load_skill"],
             )
             self.assertNotIn("当前计划", call["system"])
             self.assertIn(str(Path.cwd()), call["system"])
@@ -621,12 +670,18 @@ class TurnFixture(unittest.TestCase):
         self.permissions = Permissions(mode="auto", workspace=Path.cwd())
         self.plan = PlanManager()
         update_plan.bind(self.plan)
+        self.skills = SkillManager(
+            workspace=NO_SKILLS / "work",
+            home=NO_SKILLS / "home",
+        )
+        load_skill.bind(self.skills.load)
         self.stats = SessionStats(model=CONFIG["model"], workspace=str(Path.cwd()))
         self.events: list[str] = []
 
     def tearDown(self) -> None:
         update_plan.bind(None)
         bind_agents(None)
+        load_skill.bind(None)
 
     def make_session(self, main_model, worker_model):
         subagents = SubAgentManager(
@@ -642,6 +697,7 @@ class TurnFixture(unittest.TestCase):
             model=main_model,
             permissions=self.permissions,
             plan=self.plan,
+            skills=self.skills,
             subagents=subagents,
             stats=self.stats,
         )
@@ -667,6 +723,44 @@ class TurnFixture(unittest.TestCase):
             "stdout": out.getvalue(),
             "stderr": err.getvalue(),
         }
+
+
+class StepLimitTest(TurnFixture):
+    def test_exhausted_turn_still_gets_a_conclusion(self):
+        replies = [call_reply("list_agents", {}) for _ in range(cli.MAX_STEPS)]
+        replies.append(text_reply("结论：查到一半，剩下的没查完。"))
+        main = FakeModel(scripted(*replies))
+        session = self.make_session(main, FakeModel(scripted()))
+        result = self.run_turn(session)
+
+        self.assertEqual(result["code"], 0)
+        self.assertEqual(len(main.calls), cli.MAX_STEPS + 1)
+        self.assertEqual(main.calls[-1]["tools"], [], "收尾请求不带工具")
+        self.assertEqual(result["shown"], ["结论：查到一半，剩下的没查完。"])
+        self.assertIn("步上限", result["stderr"])
+        self.assertEqual(result["messages"][-1]["role"], "assistant")
+        self.assertEqual(self.stats.requests, cli.MAX_STEPS + 1, "收尾请求也记账")
+
+    def test_failed_conclusion_is_rolled_back(self):
+        replies = [call_reply("list_agents", {}) for _ in range(cli.MAX_STEPS)]
+        replies.append(call_reply("list_agents", {}))  # 收尾请求里还想调工具
+        main = FakeModel(scripted(*replies))
+        session = self.make_session(main, FakeModel(scripted()))
+        result = self.run_turn(session)
+
+        self.assertEqual(result["code"], 1)
+        self.assertIn("步上限", result["stderr"])
+        self.assertEqual(result["shown"], [], "没答出来就不该有最终答复")
+        dumped = json.dumps(result["messages"], ensure_ascii=False)
+        self.assertNotIn("步数用完了", dumped, "没答出来的收尾请求不该留在历史里")
+
+    def test_a_finished_turn_gets_no_extra_request(self):
+        main = FakeModel(scripted(text_reply("做完了")))
+        session = self.make_session(main, FakeModel(scripted()))
+        result = self.run_turn(session)
+
+        self.assertEqual(result["code"], 0)
+        self.assertEqual(len(main.calls), 1)
 
 
 class WrapUpTest(TurnFixture):
@@ -749,7 +843,10 @@ class WrapUpTest(TurnFixture):
         self.assertIn("模型没有给出有效答复", result["stderr"])
         self.assertIn("worker 报告", result["stderr"] + "".join(result["shown"]))
         last = result["messages"][-1]
-        self.assertEqual(last["role"], "user", "没有配对的 tool_use 不许进历史")
+        self.assertEqual(last["role"], "assistant", "综合没成：临时加的内部请求要撤掉")
+        dumped = json.dumps(result["messages"], ensure_ascii=False)
+        self.assertNotIn("glob", dumped, "没有配对的 tool_use 不许进历史")
+        self.assertNotIn("下面是你派出去的子 agent", dumped, "撤掉的内部请求不留在历史里")
 
     def test_truncated_synthesis_is_not_presented_as_the_final_answer(self):
         worker = FakeModel(scripted(text_reply("worker 报告：查完了")))

@@ -30,6 +30,7 @@ EXPECTED_ORDER = [
     "list_agents",
     "wait_agent",
     "close_agent",
+    "load_skill",
 ]
 
 # 安全账本：每个工具说自己多危险、哪些入参受工作区约束。
@@ -49,6 +50,8 @@ EXPECTED_LEDGER = {
     "list_agents": ("read", ()),
     "wait_agent": ("read", ()),
     "close_agent": ("read", ()),
+    # name 是查表的键，不是路径：Skill 根目录由 skills.py 自己验，不进审批的路径表
+    "load_skill": ("read", ()),
 }
 
 # 这四个文件是册子、公共件和命令知识，不是具体工具，不要求写 RISK
