@@ -490,7 +490,10 @@ def compress(
     # 直接拼会造出两条连着的 user 消息，恢复重建时被合并，两边就对不上了。
     note = ""
     if _contains_text(messages, strip_texts):
-        note = "（旧的项目记忆注入块已从压缩输入里移除；本轮仍然有效的记忆放在摘要后面。）"
+        if inject_text.strip():
+            note = "（旧的项目记忆注入块已从压缩输入里移除；本轮仍然有效的记忆放在摘要后面。）"
+        else:
+            note = "（旧的项目记忆注入块已从压缩输入里移除；本轮没有需要重新放入的记忆。）"
     result: list[dict[str, Any]] = []
     session_history.append_message(result, build_summary_message(cut, len(base), text, note))
     if inject_text.strip():
