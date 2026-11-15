@@ -13,7 +13,8 @@
     python -m carrycode "看看这个目录"        # 一次性跑完就退出，结束时打印会话 ID
 
     对话框里：/help 看命令，/sessions 列会话，/resume <id> 恢复，
-    /new 开新会话，/exit 或 Ctrl-D 退出，Ctrl-C 中断当前轮
+    /new 开新会话，/context 看上下文占用，/compact 立刻压一次，
+    /exit 或 Ctrl-D 退出，Ctrl-C 中断当前轮
 
 配置：先读仓库根的 .env，再用同名环境变量覆盖
 
@@ -27,6 +28,7 @@
     agent_loop.py      模型 → 工具 → 模型的循环（主 agent 和子 agent 共用）
     session_store.py   会话文件：目录、ID、跨进程锁、追加写、读取与校验
     session_history.py 记录 → 模型 messages + 给人看的对话（纯内存投影）
+    compact.py         上下文压缩：窗口预算、用量估算、摘要生成
     subagents.py       子 agent：记录、线程、等待、关闭、报告拼装
     plan.py            计划状态：存和校验（PlanManager）
     plan_context.py    把最新清单拼进 system（with_plan_context）
@@ -54,14 +56,14 @@ import argparse
 import json
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import __version__, agent_loop, session_history, session_store
+from . import __version__, agent_loop, compact, session_history, session_store
 from .hooks import SESSION_END, SESSION_START, Hooks
-from .model import Model, load_config
+from .model import MAX_TOKENS, Model, load_config
 from .permissions import Permissions
 from .plan import PlanManager, format_plan
 from .plan_context import with_plan_context
@@ -155,17 +157,41 @@ class Session:
     stats: SessionStats
     store: SessionStore | None = None
     record: SessionLog | None = None
+    # 上下文预算：窗口 - 输出预留。第一次用到时才算，测试里可以直接换成小窗口。
+    budget: compact.Budget | None = None
+    # 最近一次主 agent 请求的用量锚点。压缩之后必须清空：历史整份换过了，
+    # 旧锚点不再对应任何现存内容，留着会把已用算错。
+    context_anchor: compact.Anchor | None = None
+    estimator: compact.Estimator = field(default_factory=compact.Estimator)
 
     def request(
         self,
         messages: list[dict[str, Any]],
         system: str,
         tools: list[dict[str, Any]],
+        *,
+        track_context: bool = True,
     ) -> dict[str, Any]:
-        """主 agent 的一次请求：顺手记账。子 agent 在自己的线程里记自己的。"""
+        """主 agent 的一次请求：顺手记账。子 agent 在自己的线程里记自己的。
+
+        track_context 为假时不动上下文锚点和校准系数：摘要请求走的就是这条路。
+        它发的是一段临时提示，不能拿来当「当前上下文有多大」的证据。
+        """
         self.stats.record_request()
+        previous = self.context_anchor if track_context else None
+        estimated = 0
+        if previous is not None and previous.length <= len(messages):
+            estimated = compact.base_estimate(messages[previous.length:])
+
         data = self.model.call(messages, system, tools)
         self.stats.record_usage(data.get("usage"))
+
+        if track_context:
+            total = compact.usage_total(data.get("usage"))
+            if previous is not None and total > previous.total:
+                self.estimator.observe(estimated, total - previous.total)
+            # 没有 usage 就不设锚点：宁可用估算，也不能拿 0 当真实值
+            self.context_anchor = compact.Anchor(length=len(messages), total=total) if total else None
         return data
 
 
@@ -189,6 +215,14 @@ class SessionRecorder:
 
     def tool_result(self, result: dict[str, Any]) -> None:
         self.log.append(session_store.tool_result_record(self.turn, result))
+
+    def compact(self, messages: list[dict[str, Any]]) -> None:
+        """把压缩后的完整历史写进会话文件。
+
+        写失败抛 SessionError，调用方必须放弃这次压缩、也不能换内存里的历史：
+        快照没落盘就等于没压过。
+        """
+        self.log.append(session_store.compact_record(self.turn, messages))
 
     def end(self, outcome: str) -> None:
         self.log.append(session_store.turn_end_record(self.turn, outcome))
@@ -441,6 +475,133 @@ def _print_saved_session(session: Session) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 上下文压缩：什么时候压、压完怎么说
+# ---------------------------------------------------------------------------
+
+
+def _budget(session: Session) -> compact.Budget:
+    """算一次窗口预算。算完挂在 session 上：窗口不会在一场会话中途变。"""
+    if session.budget is None:
+        session.budget = compact.resolve_budget(
+            session.config.get("model", ""),
+            session.config.get("base_url", ""),
+            MAX_TOKENS,
+        )
+    return session.budget
+
+
+def _summary_request(session: Session) -> compact.SummaryRequest:
+    """摘要请求：走同一把请求锁、同一份统计，但不碰上下文锚点。"""
+
+    def request(messages, system, tools):
+        return session.request(messages, system, tools, track_context=False)
+
+    return request
+
+
+def _context_size(session: Session, messages: list[dict[str, Any]]) -> int:
+    return compact.used(messages, session.context_anchor, session.estimator)
+
+
+def _compress(
+    session: Session,
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]] | None, int]:
+    """压一次，返回 (新的消息列表, 压缩前的占用)。不落盘、不换内存。
+
+    压不成时把锚点还原：摘要请求走的是临时内容，它会把锚点弄脏，
+    但历史并没有变，旧锚点仍然有效。
+    """
+    before = _context_size(session, messages)
+    anchor = session.context_anchor
+    new = compact.compress(messages, _summary_request(session), _budget(session), session.estimator)
+    if new is None:
+        session.context_anchor = anchor
+        return None, before
+    return new, before
+
+
+def maybe_compact(
+    messages: list[dict[str, Any]],
+    session: Session,
+    recorder: SessionRecorder | None,
+) -> bool:
+    """轮次结束时的自动压缩。没到触发线、没有会话文件、压不成，都安静返回。"""
+    if recorder is None or session.record is None:
+        # 没有会话文件时不压：中断回滚的逻辑假设历史只增长，压缩会让它失效
+        return False
+    budget = _budget(session)
+    if budget.effective <= 0:
+        return False
+    if _context_size(session, messages) < budget.effective * compact.TRIGGER_RATIO:
+        return False
+
+    new, before = _compress(session, messages)
+    if new is None:
+        _line("（上下文已过触发线，但这次没有压成，历史保持原样）", sys.stderr)
+        return False
+
+    recorder.compact(new)  # 写失败抛 SessionError，交给 run_turn 的中断路径
+    messages[:] = new
+    session.context_anchor = None
+    _line(f"（上下文压缩：{before:,} → {_context_size(session, messages):,} token）")
+    return True
+
+
+def _compact_now(session: Session, messages: list[dict[str, Any]]) -> bool:
+    """手动 /compact：不看阈值，压完自己开一轮把快照写下去。
+
+    单独占一轮是有原因的：压缩快照只有在它所在的轮次正常结束时才算数。
+    写在对话框里、后面不跟 turn_end，快照就永远不会生效，而且不报错。
+    """
+    if session.record is None:
+        _line("（没有会话文件，不压缩：压出来的快照没地方存，恢复时会对不上）", sys.stderr)
+        return False
+
+    new, before = _compress(session, messages)
+    if new is None:
+        _line("（这次没压成：消息太少，或者压完不够短）", sys.stderr)
+        return False
+
+    turn = session.record.begin_turn()
+    try:
+        session.record.append(session_store.compact_record(turn, new))
+        session.record.append(session_store.turn_end_record(turn, "completed"))
+    except SessionError as error:
+        _line(f"✗ 压缩快照没写进会话文件：{error}", sys.stderr)
+        return False
+
+    messages[:] = new
+    session.context_anchor = None
+    _line(
+        f"（上下文压缩：{before:,} → {_context_size(session, messages):,} token，"
+        "快照已写入会话文件）"
+    )
+    return True
+
+
+def _show_context(session: Session, messages: list[dict[str, Any]]) -> None:
+    """/context：把窗口、已用、锚点和估算系数摊开，方便核对。"""
+    budget = _budget(session)
+    used = _context_size(session, messages)
+    percent = used / budget.effective * 100 if budget.effective > 0 else 0.0
+    _line(f"上下文 {used:,} / {budget.effective:,} token（{percent:.1f}%）")
+    anchor = session.context_anchor
+    if anchor is None:
+        _line("  还没有锚点：以上全部是估算")
+    else:
+        _line(
+            f"  锚点 {anchor.total:,}（上次请求发了 {anchor.length} 条消息）"
+            f" · 其后新增估算 {max(0, used - anchor.total):,}"
+        )
+    _line(f"  窗口 {budget.window:,}（{budget.source}）· 输出预留 {budget.max_output:,}")
+    _line(f"  估算系数 {session.estimator.ratio:.2f}（校准 {session.estimator.samples} 次）")
+    for line in compact.describe(budget):
+        _line(f"  {line}")
+    _line()
+
+
+# ---------------------------------------------------------------------------
 # 主回合：模型 ↔ 工具；收尾时把子 agent 的报告收进来
 # ---------------------------------------------------------------------------
 
@@ -481,6 +642,8 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
             recorder.message(user_message)
         session_history.append_message(messages, user_message)
         outcome, held = _main_steps(messages, session, turn, catalog, recorder)
+        # 压缩放在收尾之前：收尾可能还要再发一次请求，先压完那次请求会轻松些
+        maybe_compact(messages, session, recorder)
         code = _wrap_up(messages, session, turn, outcome, held, recorder)
         if recorder is not None:
             # 撞到步数上限的轮次哪怕收尾成功，也只算“消息完整、任务没做完”。
@@ -512,6 +675,8 @@ def _abort_turn(
     except SessionError:
         return
     messages[:] = history.messages
+    # 历史刚被整份换过，旧锚点不再对应任何现存内容
+    session.context_anchor = None
     if history.unfinished_turn is None:
         return
     try:
@@ -740,6 +905,8 @@ def repl(
         if line == "/help":
             _line("  /help       这条帮助")
             _line("  /plan       看当前计划（只读）")
+            _line("  /context    看上下文占用：窗口、已用、锚点、估算系数")
+            _line("  /compact    立刻压缩一次上下文（快照写进会话文件）")
             _line("  /sessions   列出当前工作目录下的会话（ID、时间、第一个问题）")
             _line("  /resume ID  恢复一条会话：显示历史，接着往下聊")
             _line("  /new        开一段新会话（历史和计划清空，旧记录保留）")
@@ -752,6 +919,13 @@ def repl(
             continue
         if line == "/plan":
             _line(format_plan(session.plan.snapshot()))
+            _line()
+            continue
+        if line == "/context":
+            _show_context(session, messages)
+            continue
+        if line == "/compact":
+            _compact_now(session, messages)
             _line()
             continue
         if line == "/sessions":
