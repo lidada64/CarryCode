@@ -345,6 +345,13 @@ class ManagerTest(unittest.TestCase):
         self.assertTrue(any("不是 JSON" in problem for problem in report.problems))
         self.assertEqual(self.manager.state.processed_through(SESSION_ID), 0)
 
+    def test_describe_lists_entries_and_consolidation_progress(self) -> None:
+        self.add_entry(name="缩进用 tab")
+        lines = self.manager.describe()
+        self.assertIn("项目记忆 1 条", lines[0])
+        self.assertTrue(any("缩进用 tab" in line for line in lines))
+        self.assertTrue(any("距上次整理" in line for line in lines))
+
     def test_empty_result_advances_progress(self) -> None:
         report = self.extract([user_message(1, "今天天气不错"), end_turn(1)])
         self.assertEqual(report.added, [])

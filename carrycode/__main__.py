@@ -13,7 +13,7 @@
     python -m carrycode "看看这个目录"        # 一次性跑完就退出，结束时打印会话 ID
 
     对话框里：/help 看命令，/sessions 列会话，/resume <id> 恢复，
-    /new 开新会话，/context 看上下文占用，/compact 立刻压一次，
+    /new 开新会话，/memory 看项目记忆，/context 看上下文占用，/compact 立刻压一次，
     /exit 或 Ctrl-D 退出，Ctrl-C 中断当前轮
 
 配置：先读仓库根的 .env，再用同名环境变量覆盖
@@ -1048,6 +1048,7 @@ def repl(
             _line(f"  其它输入都当任务发给模型；每轮最多 {MAX_STEPS} 次模型请求，用满后再要一次收尾。")
             _line(f"  子 agent 由模型自己用 spawn_agent 派，只读，最多 {MAX_CONCURRENT} 个同时跑。")
             _line("  本地 Skill 放在 .carrycode/skills/<名字>/SKILL.md，模型用 load_skill 按需读正文。")
+            _line("  项目规则读 CaAgent.md（全局、项目根、子目录）；项目记忆存在 ~/.carrycode/memory/ 下。")
             _line("  每一轮都会写进会话文件；退出时会打印恢复用的 ID。")
             _line()
             continue

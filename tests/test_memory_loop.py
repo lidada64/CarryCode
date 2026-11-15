@@ -346,6 +346,50 @@ class MemoryLoopTest(unittest.TestCase):
             "恢复出来的注入集合要和内存里的一致",
         )
 
+    def test_repl_memory_command_is_read_only(self) -> None:
+        log = self.store.create(model=CONFIG["model"])
+        self.addCleanup(log.close)
+        session = self.make_session(log)
+        out = io.StringIO()
+
+        with (
+            patch("builtins.input", side_effect=["/memory", "/exit"]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = cli.repl(session, [])
+
+        self.assertEqual(code, 0)
+        self.assertIn("项目记忆 0 条", out.getvalue())
+        self.assertIn(str(session.memory.store.base), out.getvalue())
+        self.assertEqual(self.memory_injects(log), [], "/memory 不许写会话文件")
+
+    def test_new_session_clears_injections_but_keeps_project_memory(self) -> None:
+        log = self.store.create(model=CONFIG["model"])
+        session = self.make_session(log)
+        self.addCleanup(lambda: session.record.close() if session.record is not None else None)
+        messages: list = []
+        self.model.extract = ADD_TAB
+        self.run_turn(session, messages, "记住：以后写 Python 用 tab 缩进。")
+        self.model.extract = "[]"
+        self.run_turn(session, messages, "缩进用哪种？")
+        self.assertTrue(session.memory_context.blocks)
+        entries_before = [entry.id for entry in session.memory.entries]
+
+        out = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=["/new", "/memory", "/exit"]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = cli.repl(session, messages)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(messages, [], "/new 要清空会话上下文")
+        self.assertEqual(session.memory_context.blocks, (), "/new 要清空注入集合")
+        self.assertIn("项目记忆 1 条", out.getvalue(), "/new 不清项目记忆")
+        self.assertEqual([entry.id for entry in session.memory.entries], entries_before)
+
     def test_resume_does_not_replace_old_block_and_new_session_reuses_memory(self) -> None:
         log = self.store.create(model=CONFIG["model"])
         session = self.make_session(log)
