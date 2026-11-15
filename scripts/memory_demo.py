@@ -329,27 +329,29 @@ def main() -> int:
             "压缩后新的前缀里这一条仍然算已注入",
         )
 
-    rule("五、重启恢复：旧注入原样重放，不重复追加")
+    rule("五、重启恢复：只带回对话文字，记忆下一轮重新筛选")
     log.close()
     reopened = store.open(log.id)
     history = session_history.rebuild(reopened.read())
-    resumed = make_session(model, reopened)
-    resumed_messages = list(history.messages)
-    resumed.memory_context.load(history.memory_blocks)
-    before_count = len(injects(reopened))
-    line("> 恢复后问：缩进和行宽按什么来？")
-    run_turn(resumed, resumed_messages, "缩进和行宽按什么来？")
-    after_count = len(injects(reopened))
-    check(
-        after_count == before_count,
-        "同一修订已经在上下文里，恢复后的下一轮不再追加",
-    )
-    check(
-        session_history.rebuild(reopened.read()).messages == resumed_messages,
-        "恢复后继续聊，历史仍然和落盘记录逐字一致",
-    )
-    check(bool(memory_text(resumed_messages)), "恢复出来的上下文里仍然带着那块记忆")
     reopened.close()
+    current = store.create(model="deepseek-flash")
+    resumed = make_session(model, current)
+    resumed_messages: list = []
+    line("恢复出来的历史（工具调用、结果和旧的记忆块都不回放）：")
+    resumed_ok = cli._resume_into(resumed, resumed_messages, log.id)
+    check(resumed_ok, "会话恢复成功")
+    check(resumed_messages == history.conversation, "恢复的上下文只含交流文字")
+    check(memory_text(resumed_messages) == "", "旧的记忆注入块没有被重新塞回上下文")
+    line("> 恢复后问：缩进和行宽按什么来？")
+    before_count = len(injects(resumed.record))
+    run_turn(resumed, resumed_messages, "缩进和行宽按什么来？")
+    after_count = len(injects(resumed.record))
+    check(
+        after_count == before_count + 1,
+        "恢复后的上下文里没有那块记忆，下一轮重新筛选并注入",
+    )
+    check(memory_text(resumed_messages) == block, "重新放进去的还是同一块正文")
+    resumed.record.close()
 
     rule("六、同一项目的新会话：记忆从磁盘重新加载")
     new_log = store.create(model="deepseek-flash")

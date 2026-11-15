@@ -4,8 +4,8 @@
 
     memory_context.py  这一层只管「放进上下文的那段文字」和版本判定
     memory.py          选哪些条目、正文是什么、什么时候提取和整理
-    session_store.py   memory_inject 记录：注入块的正文和来源版本
-    session_history.py 恢复时按记录原样重放，不回读新版覆盖旧块
+    session_store.py   memory_inject 记录：日志里保留注入块的正文和来源版本
+    session_history.py 完整投影按记录重放注入块；对话视图把它们排除在外
     compact.py         压缩时先移除旧注入，摘要之后再放进本轮有效版本
 
 两条规矩：

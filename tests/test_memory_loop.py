@@ -390,7 +390,7 @@ class MemoryLoopTest(unittest.TestCase):
         self.assertIn("项目记忆 1 条", out.getvalue(), "/new 不清项目记忆")
         self.assertEqual([entry.id for entry in session.memory.entries], entries_before)
 
-    def test_resume_does_not_replace_old_block_and_new_session_reuses_memory(self) -> None:
+    def test_resume_restores_conversation_and_reinjects_memory(self) -> None:
         log = self.store.create(model=CONFIG["model"])
         session = self.make_session(log)
         messages: list = []
@@ -402,19 +402,29 @@ class MemoryLoopTest(unittest.TestCase):
         self.assertTrue(block)
         log.close()
 
-        # 恢复：历史里的注入块原样重放，同一修订不再追加
+        # 恢复只带回对话文字：旧注入块和工具块都不回放
         reopened = self.store.open(log.id)
-        self.addCleanup(reopened.close)
         history = session_history.rebuild(reopened.read())
-        resumed = self.make_session(reopened)
-        resumed_messages = list(history.messages)
-        resumed.memory_context.load(history.memory_blocks)
-        self.assertEqual(resumed.memory_context.versions(resumed_messages), {session.memory.entries[0].id: 1})
+        reopened.close()
+        current = self.store.create(model=CONFIG["model"])
+        resumed = self.make_session(current)
+        self.addCleanup(lambda: resumed.record.close() if resumed.record is not None else None)
+        resumed_messages: list = []
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            resumed_ok = cli._resume_into(resumed, resumed_messages, log.id)
 
+        self.assertTrue(resumed_ok)
+        self.assertEqual(resumed_messages, history.conversation)
+        self.assertEqual(self.memory_block_text(resumed_messages), "")
+        self.assertEqual(resumed.memory_context.blocks, ())
+        self.assertIn("以后写 Python 用 tab 缩进", self.texts(resumed_messages)[0])
+
+        # 下一轮重新筛选：同一修订在新的上下文里重新注入一次
         self.run_turn(resumed, resumed_messages, "缩进和行宽按什么来？")
-        self.assertEqual(self.memory_injects(reopened), self.memory_injects(log)[:1])
-        self.assertIn(block, self.texts(resumed_messages))
-        self.assert_same_rebuild(reopened, resumed_messages)
+        injects = self.memory_injects(resumed.record)
+        self.assertEqual(len(injects), 2, "恢复后的上下文里没有那块记忆，应该重新注入")
+        self.assertEqual(injects[-1]["text"], block)
+        self.assertEqual(self.texts(resumed_messages).count(block), 1)
 
         # 同一个项目里的新会话：历史是空的，但记忆从磁盘重新加载并注入
         new_log = self.store.create(model=CONFIG["model"])

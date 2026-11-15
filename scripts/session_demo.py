@@ -345,7 +345,8 @@ def phase_three(env: dict[str, str], session_id: str) -> None:
 
     after = _record_count(path)
     print()
-    print(f"【发生了什么】历史恢复出来了，缺失的工具结果用“未知”占位（不会假装成功或失败）。")
+    print(f"【发生了什么】历史恢复出来了：上下文只回放用户问题和 assistant 回答，")
+    print("  没有结果的工具调用不会拼回消息里，也不会假装成功或失败。")
     print(f"  恢复本身只读不执行；同时把恢复标记写回文件：记录数 {before} → {after}（多了 recovery 和 turn_end）。")
     if after > before:
         print("  新写回的行：")

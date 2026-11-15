@@ -193,6 +193,8 @@ CarryCode 当前压缩在轮次边界执行，轮内余量不足则提前收尾�
 
 恢复先按日志还原历史注入和有效 compact，再在下一轮加载当前规则、筛选当前记忆。当前记忆更新通过追加新版体现，不能修改恢复出的旧消息。
 
+实现时按使用反馈改了恢复的粒度：只回放对话文字，工具调用、工具结果、thinking、内部提示和记忆注入块都不进恢复后的上下文；`memory_inject` 仍完整落盘，下一轮重新筛选。细节和取舍见 §13 第 3 条。
+
 `/new` 清空会话上下文与注入集合，但不清项目记忆。恢复使用恢复后会话绑定的项目编号，不能把另一项目的记忆接进来。项目目录不存在或身份不匹配的处理进入后续错误兜底设计。
 
 规则与 memory 的本轮快照需贯穿常规请求、提前收尾及子 agent 报告综合，避免主流程有规则而最终收尾丢失规则。
@@ -257,13 +259,14 @@ CarryCode 当前压缩在轮次边界执行，轮内余量不足则提前收尾�
 - 第一步：`rules.py` + `RuleManager`。项目根取最近的 Git 工作树根，没有 Git 时用会话工作目录；读取顺序是全局 → 项目根 → 子目录，冲突时靠后的优先；单份 20,000 字符、整轮 60,000 字符上限，读不了或超限都报诊断并跳过。主步骤、收尾综合、步数用满的收尾请求和这一轮起的子 agent 共用同一份快照；内容没变时渲染逐字相同。测试在 `tests/test_rules.py`。
 - 第二步：`memory.py` 的 `MemoryStore` / `MemoryManager`。`~/.carrycode/memory/<project-id>/` 下是 `entries/<id>.md`、生成的 `MEMORY.md` 和 `state.json`；原子写、ID 只查表不拼路径、同一项目的写入在进程内串行。`build_evidence` 只读原始日志里已结束的轮次，排除压缩快照、旧记忆注入、内部综合提示、thinking 和恢复时合成的工具结果，按最多 5 轮 / 24,000 字符分批。测试在 `tests/test_memory.py`。
 - 第三步：轮后提取。独立、不带工具的请求；结构校验（类型、长度、id 是否存在）；同名 add 跳过，update 保留 created 和来源、修订号加一；空结果也推进进度，请求失败或结果不是 JSON 时不推进；整理在「记忆数 ≥ 10 且累计变更 ≥ 10」时触发，只动送进提示词的那一批（最多 50 条），完成后重置计数。测试在 `tests/test_memory.py`。
-- 第四步：`memory_context.py` 的注入块、版本判定与长度预算；`session_store.memory_inject` 记录 + `session_history` 原样重放（相邻 user 内容仍按现有规则合并）。筛选一轮一次、最多 5 条，模型失败退回关键词匹配；同一 id + 修订不重复追加，新版追加并标明替代哪个修订；恢复时把 `History.memory_blocks` 装回 `MemoryContext`。测试在 `tests/test_memory_context.py` 和 `tests/test_memory_loop.py`。
+- 第四步：`memory_context.py` 的注入块、版本判定与长度预算；`session_store.memory_inject` 记录 + `session_history` 的 `memory_blocks`（相邻 user 内容仍按现有规则合并）。筛选一轮一次、最多 5 条，模型失败退回关键词匹配；同一 id + 修订不重复追加，新版追加并标明替代哪个修订。恢复按使用后的反馈调整：只回放对话文字，注入块不塞回上下文，下一轮重新筛选（见下面第 3 条）。测试在 `tests/test_memory_context.py` 和 `tests/test_memory_loop.py`。
 - 第五步：`compact.compress` 新增 `strip_texts` / `inject_text`。旧注入不进摘要输入、也不留在尾段，本轮仍然有效的块放在摘要之后；完整候选照旧校验后才写快照；压缩后 `MemoryContext.rebase`，只保留新前缀里还看得见的块，并清空用量锚点。手动 `/compact` 没有新任务筛选输入时，用最近一次仍然有效的选中集合。测试覆盖在 `tests/test_memory_context.py` 和 `tests/test_memory_loop.py`。
-- 第六步：`scripts/memory_demo.py` 和 `run-memory-demo.cmd`；README 增加「固定规则」「项目记忆」两节。`tests/test_memory_loop.py` 覆盖提取 → 次轮注入 → 压缩 → 重启恢复 → 新会话复用，并在每一步拿会话文件重建比对。
+- 第六步：`scripts/memory_demo.py` 和 `run-memory-demo.cmd`；README 增加「固定规则」「项目记忆」两节。`tests/test_memory_loop.py` 覆盖提取 → 次轮注入 → 压缩 → 重启恢复（只带对话文字、重新注入）→ 新会话复用，并在每一步拿会话文件重建比对。
 
-和计划不同的两处：
+和计划不同的三处：
 
 1. 轮首注入预算不够时，本轮整条不注入并在终端说明，没有在首次主请求之前改历史做一次压缩。轮内换历史容易把当轮的提问和工具配对一起动；记忆块按整条丢弃、不截半，轮末压缩照旧。注入上限本身只有 2 万字符，和 85% 触发线之间的余量相比很小，实际很少走到这一步。
 2. 提取进度按「已结束轮次」推进：遇到没有 `turn_end` 的轮次就停下，等恢复补写结束状态；单轮原始记录超过单批上限时这一轮不提取，进度停在它前面。不裁掉输入却把整段日志标成已处理。
+3. 恢复只回放对话文字，这是第 9 节「还原历史注入」的修订：`tool_use` / `tool_result`、thinking、内部提示和 `memory_inject` 块都不进恢复后的上下文，只保留用户问题和 assistant 可见回答。`memory_inject` 记录仍完整落盘，日志追得回去；下一轮按当前记忆重新筛选，因此恢复后的第一轮可能重新注入同一修订。中断轮次的 `recovery` + `turn_end(interrupted)` 照旧写回。这样恢复出来的上下文短、没有过期工具证据，代价是模型需要时会重新读一遍文件或重新执行命令。
 
 仍然留给后续错误兜底设计的：提取、筛选、整理持续失败的告警与重试上限；跨进程的写入锁；项目移动、不同 worktree 共享与记忆迁移；查看、编辑、删除记忆的完整交互命令；超大目录的多级检索与后台执行。

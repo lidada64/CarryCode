@@ -18,17 +18,19 @@ RISK = "read"
 
 SCHEMA = {
     "description": (
-        "派一个只读子 agent 去查一件独立的事，立刻返回 agent_id，不等它跑完。"
+        "派一个只读子 agent 去查一件独立的小事，立刻返回 agent_id，不等它跑完。"
         "它有自己的上下文、看不到当前对话，只能用 read_file / glob / grep，"
         "不能改文件、跑命令、也不会再派子 agent；最多 3 个同时跑。"
-        "任务要写清楚查什么、要什么证据。拿到 id 后用 wait_agent 收报告。"
+        "任务要窄：一个问题、一个目录或一个符号；范围大就拆成几个小任务分别派，"
+        "不要把整个仓库或整份文件交给一个子 agent。任务里写清楚查什么、要什么证据。"
+        "拿到 id 后用 wait_agent 收报告。"
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "task": {
                 "type": "string",
-                "description": "一件独立、自洽的调查任务；子 agent 看不到对话和计划",
+                "description": "一件独立、范围明确的调查任务；子 agent 看不到对话和计划",
             },
         },
         "required": ["task"],

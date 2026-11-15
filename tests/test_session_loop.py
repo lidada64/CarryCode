@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from carrycode import __main__ as cli
-from carrycode import session_history, session_store
+from carrycode import memory, session_history, session_store
 from carrycode.permissions import Permissions
 from carrycode.plan import PlanManager
 from carrycode.session_report import SessionStats
@@ -153,7 +153,15 @@ class PersistenceFixture(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         patches = [
             patch.object(cli, "load_config", lambda: dict(CONFIG)),
-            patch.dict(os.environ, {session_store.SESSION_DIR_ENV: str(self.root)}),
+            patch.dict(
+                os.environ,
+                {
+                    session_store.SESSION_DIR_ENV: str(self.root),
+                    # 记忆目录也指向临时目录：不能读真实项目记忆，否则测试的假模型
+                    # 会被筛选/提取请求多消费一轮
+                    memory.MEMORY_DIR_ENV: str(self.base / "memory"),
+                },
+            ),
             patch("builtins.input", side_effect=EOFError),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
@@ -455,6 +463,75 @@ class CommandTest(PersistenceFixture):
         self.assertEqual(messages[0]["content"][0]["text"], "旧问题在这里")
         self.assertEqual(messages[1]["content"][0]["text"], "旧回答在这里")
         self.assertTrue(session.plan.is_empty, "恢复不恢复计划")
+
+    def _partial_tool_session(self):
+        log = self.store.create(model="test-model")
+        turn = log.begin_turn()
+        log.append(session_store.message_record(turn, session_history.text_message("user", "跑个命令")))
+        log.append(
+            session_store.message_record(
+                turn,
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "我先看看"},
+                        {"type": "tool_use", "id": "tool_1", "name": "bash", "input": {"command": "dir"}},
+                    ],
+                },
+            )
+        )
+        log.append(session_store.tool_start_record(turn, {"id": "tool_1"}))
+        log.append(
+            session_store.tool_result_record(
+                turn,
+                {"type": "tool_result", "tool_use_id": "tool_1", "content": "a.txt", "is_error": False},
+            )
+        )
+        log.append(
+            session_store.message_record(turn, {"role": "assistant", "content": [{"type": "text", "text": "看完了"}]})
+        )
+        log.append(session_store.turn_end_record(turn, "completed"))
+        log.close()
+        return log
+
+    def test_resume_restores_conversation_text_only(self):
+        partial = self._partial_tool_session()
+        session = self.make_session(FakeModel([]))
+        messages: list = []
+
+        code, out, _err = self.run_repl(session, [f"/resume {partial.id}", "/exit"], messages)
+        self.addCleanup(session.record.close)
+
+        self.assertEqual(code, 0)
+        self.assertEqual([message["role"] for message in messages], ["user", "assistant"])
+        self.assertEqual([block["text"] for block in messages[0]["content"]], ["跑个命令"])
+        self.assertEqual(
+            [block["text"] for block in messages[1]["content"]],
+            ["我先看看", "看完了"],
+        )
+        self.assertIn("恢复只回放对话文字", out)
+        self.assertNotIn("bash:", out)
+        self.assertIn("看完了", out)
+
+    def test_turn_after_resume_gets_no_tool_blocks(self):
+        partial = self._partial_tool_session()
+        model = FakeModel([text_reply("继续做完了")])
+        session = self.make_session(model)
+        messages: list = []
+
+        code, _out, _err = self.run_repl(
+            session, [f"/resume {partial.id}", "继续", "/exit"], messages
+        )
+        self.addCleanup(session.record.close)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(model.calls, "恢复后接着跑了一轮")
+        sent = model.calls[0]
+        self.assertNotIn("tool_use", json.dumps(sent, ensure_ascii=False))
+        self.assertNotIn("tool_result", json.dumps(sent, ensure_ascii=False))
+        self.assertEqual([block["text"] for block in sent[0]["content"]], ["跑个命令"])
+        self.assertEqual([block["text"] for block in sent[1]["content"]], ["我先看看", "看完了"])
+        self.assertEqual([block["text"] for block in sent[2]["content"]], ["继续"])
 
     def test_resume_failure_keeps_the_current_session(self):
         broken_id = "20260405-153012-deadbeef"

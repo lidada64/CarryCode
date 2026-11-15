@@ -8,10 +8,14 @@
 
 两样东西都只从同一份记录算出来，不建立第二个权威存储：
 
-- messages 是恢复后继续对话要发的上下文：从最新的有效压缩快照开始，
-  往后逐条重放；没有结果的工具调用补一条**合成占位**（明确写着“未知”或“未执行”）。
+- messages 是完整投影：从最新的有效压缩快照开始，往后逐条重放，保留 tool_use / tool_result；
+  没有结果的工具调用补一条**合成占位**（明确写着“未知”或“未执行”）。同一次进程里中断后
+  对齐内存用它。
 - turns 是给人看的只读视图：按文件顺序、按轮次，展示用户问题、assistant 文本、
   工具名与入参、工具结果原文、注入的项目记忆。thinking、内部收尾提示不打印，但留在记录里。
+- conversation 只保留用户说过的文字和 assistant 可见的文字，去掉 tool_use / tool_result、
+  thinking、内部提示和记忆注入块。`--resume` / `/resume` 恢复的是这一份：旧工具调用不回放，
+  避免把一长串过期证据塞回上下文，需要时重新执行。
 
 几个不显然的规则：
 
@@ -20,8 +24,9 @@
   interrupted 或干脆没有 turn_end 的轮次里写下的快照，恢复时不采用。
 - 合成的占位结果只用于恢复后的模型上下文，展示时标成“结果未知／未执行”，
   不会被当成真实的工具返回。
-- memory_inject 记录按正文原样重放成一条 user 块（相邻 user 会合并），并进入
-  History.memory_blocks；压缩快照生效时，只有快照里还留着的块继续有效。
+- memory_inject 记录在完整投影里按正文重放成一条 user 块（相邻 user 会合并），并进入
+  History.memory_blocks；对话视图（conversation）不包含它。压缩快照生效时，只有快照里
+  还留着的块继续有效。
 """
 
 from __future__ import annotations
@@ -108,6 +113,9 @@ class History:
     # 仍然有效的注入块（正文 + 来源版本）。恢复时装载进 MemoryContext，
     # 让「哪些记忆版本已经在这个上下文里」跟着历史一起回来。
     memory_blocks: list[dict[str, Any]] = field(default_factory=list)
+    # 只含对话文字的消息：用户问题 + assistant 可见回答，不含工具、thinking、
+    # 内部提示和记忆注入块。--resume / /resume 恢复的是这一份。
+    conversation: list[dict[str, Any]] = field(default_factory=list)
 
 
 def rebuild(records: Iterable[Record], *, tail_warning: str = "") -> History:
@@ -190,6 +198,7 @@ class _Builder:
         self.last_turn = 0
         self.ignored_compacts: list[int] = []
         self.memory_blocks: list[dict[str, Any]] = []
+        self.conversation: list[dict[str, Any]] = []
 
     # -- 一条记录进来 -------------------------------------------------
 
@@ -237,6 +246,8 @@ class _Builder:
         # 上一条 assistant 的工具调用还没结果，就不能再放新消息：先补齐占位。
         self._flush(force=True, line=line)
         append_message(self.messages, message)
+        if not data.get("internal"):
+            self._conversation_message(message)
 
         if role == "user":
             internal = data.get("internal")
@@ -345,9 +356,14 @@ class _Builder:
             self.resolved = set()
             # 快照里保留下来的记忆块才算还有效；被压掉的旧注入不再重放
             present = _texts(self.messages)
+            memory_texts = {block["text"] for block in self.memory_blocks}
             self.memory_blocks = [
                 block for block in self.memory_blocks if block["text"] in present
             ]
+            # 对话视图也跟着换：摘要 + 尾段里的真实文字，记忆块不算对话
+            self.conversation = _conversation_from(
+                self.messages, skip_texts=memory_texts
+            )
             self._item(turn, DisplayItem(kind="compact", turn=turn, state="effective"))
         else:
             self.ignored_compacts.append(line)
@@ -453,9 +469,15 @@ class _Builder:
             warnings=warnings,
             unfinished_turn=unfinished,
             memory_blocks=self.memory_blocks,
+            conversation=self.conversation,
         )
 
     # -- 小工具 -------------------------------------------------------
+
+    def _conversation_message(self, message: dict[str, Any]) -> None:
+        """把一条记录投影进对话视图：只留文字，丢掉工具、thinking 和空消息。"""
+        for projected in _conversation_from([message]):
+            append_message(self.conversation, projected)
 
     def _view(self, turn: int) -> TurnView:
         view = self.turns.get(turn)
@@ -586,3 +608,36 @@ def _texts(messages: list[dict[str, Any]]) -> set[str]:
             ):
                 texts.add(block["text"])
     return texts
+
+
+def _conversation_from(
+    messages: list[dict[str, Any]], *, skip_texts: set[str] | None = None
+) -> list[dict[str, Any]]:
+    """只留对话文字：用户问题、assistant 回答，其余块全部丢掉。
+
+    跳过 skip_texts（记忆注入块的正文）；相邻同角色按既有规则合并。
+    """
+    skip = skip_texts or set()
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        blocks: list[dict[str, Any]] = []
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            text = block.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if text in skip:
+                continue
+            blocks.append({"type": "text", "text": text})
+        if blocks:
+            append_message(result, {"role": role, "content": blocks})
+    return result

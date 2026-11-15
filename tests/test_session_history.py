@@ -99,6 +99,85 @@ def recovery(turn: int, states: list[tuple[str, str]]) -> dict:
     }
 
 
+def memory_inject(turn: int, body: str) -> dict:
+    return {
+        "v": 1,
+        "type": "memory_inject",
+        "turn": turn,
+        "text": body,
+        "items": [{"id": "m-20260405-abcdef12", "revision": 1, "name": "测试记忆"}],
+    }
+
+
+class ConversationTest(unittest.TestCase):
+    """恢复只回放对话文字：工具、thinking、内部提示、记忆块都不算交流。"""
+
+    def test_conversation_drops_everything_that_is_not_dialogue(self) -> None:
+        thinking = {"type": "thinking", "thinking": "先列目录", "signature": "sig"}
+        records = log(
+            user(1, "看看目录"),
+            assistant(1, thinking, text("我先看看"), tool_use("a", "glob", {"pattern": "*"})),
+            start(1, "a"),
+            result(1, "a", "a.py\nb.py"),
+            assistant(1, text("有两个文件")),
+            user(1, "内部综合提示", internal="synthesize"),
+            memory_inject(1, "[项目记忆] 这段不是对话"),
+            end(1, "completed"),
+        )
+
+        history = rebuild(records)
+
+        self.assertEqual(
+            history.conversation,
+            [
+                {"role": "user", "content": [text("看看目录")]},
+                {"role": "assistant", "content": [text("我先看看"), text("有两个文件")]},
+            ],
+        )
+        # 完整 messages 仍然是原来的上下文，供同进程中断后对齐用
+        self.assertEqual(len(history.messages), 5)
+        self.assertEqual(history.messages[1]["content"][-1]["type"], "tool_use")
+
+    def test_conversation_follows_the_compact_snapshot_and_skips_memory(self) -> None:
+        memory_text = "[项目记忆] 缩进用 tab"
+        summary = "[上下文压缩] 摘要：前面聊过目录"
+        snapshot = [
+            {"role": "user", "content": [text(summary), text(memory_text)]},
+            {"role": "assistant", "content": [text("最近回答")]},
+        ]
+        records = log(
+            user(1, "旧问题"),
+            assistant(1, text("旧回答")),
+            memory_inject(1, memory_text),
+            end(1, "completed"),
+            compact(2, snapshot),
+            end(2, "completed"),
+            user(3, "新问题"),
+            assistant(3, text("新回答")),
+            end(3, "completed"),
+        )
+
+        history = rebuild(records)
+
+        self.assertEqual(
+            history.conversation,
+            [
+                {"role": "user", "content": [text(summary)]},
+                {"role": "assistant", "content": [text("最近回答")]},
+                {"role": "user", "content": [text("新问题")]},
+                {"role": "assistant", "content": [text("新回答")]},
+            ],
+        )
+        self.assertNotIn(memory_text, json.dumps(history.conversation, ensure_ascii=False))
+
+    def test_conversation_of_an_unfinished_turn_keeps_the_user_text(self) -> None:
+        records = log(user(1, "做一半"), assistant(1, tool_use("a", "glob", {"pattern": "*"})))
+
+        history = rebuild(records)
+
+        self.assertEqual(history.conversation, [{"role": "user", "content": [text("做一半")]}])
+
+
 class RebuildTest(unittest.TestCase):
     def test_a_complete_turn_keeps_the_original_blocks(self):
         thinking = {"type": "thinking", "thinking": "先列一下目录", "signature": "sig"}

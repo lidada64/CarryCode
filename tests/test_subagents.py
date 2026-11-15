@@ -27,11 +27,13 @@ from carrycode.subagents import (
     STATUS_COMPLETED,
     STATUS_FAILED,
     STATUS_RUNNING,
+    WORKER_MAX_REPORT_CHARS,
     WORKER_MAX_STEPS,
     WORKER_SCHEMAS,
     WORKER_TOOL_NAMES,
     SubAgentManager,
     format_reports,
+    worker_system,
 )
 from carrycode.skills import SkillManager
 from carrycode.tools import TOOLS, bind_agents, load_skill, update_plan
@@ -153,6 +155,60 @@ class WorkerToolsetTest(unittest.TestCase):
     def test_management_tools_are_not_available_to_a_worker(self):
         for name in ("spawn_agent", "list_agents", "wait_agent", "close_agent"):
             self.assertNotIn(name, WORKER_TOOL_NAMES)
+
+    def test_worker_prompt_keeps_the_task_narrow(self):
+        prompt = worker_system("C:/work")
+        self.assertIn("先停下", prompt)
+        self.assertIn("800 字", prompt)
+        self.assertIn("不要整份读大文件", prompt)
+        self.assertGreaterEqual(WORKER_MAX_STEPS, 30, "20 步在真实项目里太容易撞上")
+
+
+class WorkerLimitTest(ManagerFixture):
+    def test_worker_that_hits_its_step_limit_still_returns_what_it_said(self):
+        def respond(messages, system, tools, cancel, index):
+            return {
+                "content": [
+                    {"type": "text", "text": f"中间结论 {index}"},
+                    {"type": "tool_use", "id": f"tool_{index}", "name": "glob", "input": {"pattern": "*.py"}},
+                ],
+                "stop_reason": "tool_use",
+            }
+
+        manager = self.make_manager(FakeModel(respond), max_steps=2)
+        record = manager.spawn("查")
+        _, records = manager.wait([record["agent_id"]], 5_000)
+
+        self.assertEqual(records[0]["status"], STATUS_COMPLETED)
+        self.assertIn("中间结论 1", records[0]["result"])
+        self.assertIn("步上限", records[0]["result"])
+
+    def test_worker_that_gets_truncated_still_delivers_the_written_part(self):
+        manager = self.make_manager(
+            FakeModel(
+                lambda messages, system, tools, cancel, index: {
+                    "content": [{"type": "text", "text": "查到三处、还有两处没查"}],
+                    "stop_reason": "max_tokens",
+                }
+            )
+        )
+        record = manager.spawn("查")
+        _, records = manager.wait([record["agent_id"]], 5_000)
+
+        self.assertEqual(records[0]["status"], STATUS_COMPLETED)
+        self.assertIn("查到三处", records[0]["result"])
+        self.assertIn("max_tokens", records[0]["result"])
+
+    def test_worker_report_is_clipped_before_it_reaches_the_main_agent(self):
+        manager = self.make_manager(
+            FakeModel(lambda messages, system, tools, cancel, index: text_reply("证" * (WORKER_MAX_REPORT_CHARS + 500)))
+        )
+        record = manager.spawn("查")
+        _, records = manager.wait([record["agent_id"]], 5_000)
+
+        self.assertEqual(records[0]["status"], STATUS_COMPLETED)
+        self.assertLessEqual(len(records[0]["result"]), WORKER_MAX_REPORT_CHARS + 120)
+        self.assertIn("上限", records[0]["result"])
 
 
 class SkillWhitelistDiagnosticTest(ManagerFixture):

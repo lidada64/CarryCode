@@ -46,7 +46,13 @@ from .tools import TOOLS, dispatch, load_skill
 from .tools.base import truncate_output
 
 MAX_CONCURRENT = 3  # 同时最多几个 worker
-WORKER_MAX_STEPS = 20  # 一个 worker 最多几次模型请求（参照 MiniCode）
+# 一个 worker 最多几次模型请求。20 步在真实项目里很容易撞上：locate → 读几处 →
+# 再定位，一个中等范围的调查就能用掉一半。放宽到 40，同时靠提示词把任务切小。
+WORKER_MAX_STEPS = 40
+
+# 交给主 agent 的报告上限。报告再长也进不了主上下文多少价值，
+# 截到 4,000 字符（约 1,300 token），剩下的只是过程。
+WORKER_MAX_REPORT_CHARS = 4_000
 
 # worker 直接交给 dispatch 的只读工具。load_skill 单列一条：
 # 它要用这一轮的白名单视图，不能用主 agent 的 loader。
@@ -77,11 +83,14 @@ DEFAULT_WAIT_MS = 30_000
 
 
 def worker_system(workspace: str, catalog: skills.Catalog | None = None, rules_text: str = "") -> str:
-    """worker 的 system：只读、只干交给它的那一件事、最后交一份带证据的报告。
+    """worker 的 system：只读、只干交给它的那一件事、最后交一份带证据的短报告。
 
     catalog 是这一轮的白名单视图：只写名字和简介，正文由 load_skill 按需读。
     rules_text 是主 agent 这一轮的固定规则快照：子 agent 继承规则，但不因此
     获得任何新的执行能力——只读限制和工具白名单照旧。
+
+    提示词刻意把范围压小：worker 的上下文、步数和单次输出都有上限，任务一宽
+    就容易在总结阶段撞 max_tokens，或者到步数上限还没收尾。
     """
     inheritance = (
         f"\n以上规则也约束你的做法，但不改变你的只读限制和工具白名单。\n"
@@ -95,10 +104,12 @@ def worker_system(workspace: str, catalog: skills.Catalog | None = None, rules_t
 
 规则：
 1. 只查用户消息里交给你的那一件事，不要顺手扩大范围。
-2. 只能用 read_file、glob、grep 和 load_skill 拿证据；调不了 bash，也改不了文件、起不了别的子 agent。
-3. 结论要落到证据上：写清文件路径、行号，必要时带上原文片段。
-4. 最后给一份简短报告：结论、证据（路径:行号）、还没搞清的地方。
-5. 不要说改过任何文件——改代码是主 agent 的事。用中文写。
+2. 任务看起来比预想的大时，先停下并汇报已经查到的、以及还要查什么；不要自己接着扩大范围。
+3. 先用 glob / grep 定位，再用 read_file 的 offset / limit 读相关片段；不要整份读大文件，也不要在报告里复述工具输出。
+4. 只能用 read_file、glob、grep 和 load_skill 拿证据；调不了 bash，也改不了文件、起不了别的子 agent。
+5. 结论要落到证据上：写清文件路径、行号，必要时只引必要的那几行原文。
+6. 最后给一份短报告：结论（最多 4 条）、证据（路径:行号）、还没搞清的地方；整份报告控制在 800 字以内。
+7. 不要说改过任何文件——改代码是主 agent 的事。用中文写。
 """
     if rules_text.strip():
         prompt = f"{prompt}\n{rules_text}{inheritance}"
@@ -337,6 +348,14 @@ class SubAgentManager:
             messages: list[dict[str, Any]] = [
                 {"role": "user", "content": [{"type": "text", "text": record.task}]}
             ]
+            # worker 的中间文本也记一份：撞到步数上限时，至少还能把最后说过的内容交回去。
+            seen_text = ""
+
+            def on_text(text: str, final: bool) -> None:
+                nonlocal seen_text
+                if isinstance(text, str) and text.strip():
+                    seen_text = text.strip()
+
             outcome = agent_loop.run_steps(
                 messages,
                 request=lambda msgs, system, tools: self._request(record, msgs, system, tools),
@@ -344,10 +363,35 @@ class SubAgentManager:
                 tools=WORKER_SCHEMAS,
                 execute=lambda call: self._execute(record, call),
                 max_steps=self._max_steps,
+                on_text=on_text,
                 cancel=record.cancel,
             )
             if outcome.code == 0:
-                self._finish(record, STATUS_COMPLETED, result=outcome.final_text.strip())
+                self._finish(
+                    record,
+                    STATUS_COMPLETED,
+                    result=_clip_report(outcome.final_text.strip()),
+                )
+            elif outcome.stop_reason == "max_tokens" and outcome.final_text.strip():
+                # 输出上限截断：已经写出来的部分仍然有用，标明截断后交回去
+                self._finish(
+                    record,
+                    STATUS_COMPLETED,
+                    result=_clip_report(
+                        outcome.final_text.strip()
+                        + "\n\n（报告被 max_tokens 截断，以上是已经写完的部分。）"
+                    ),
+                )
+            elif outcome.exhausted and seen_text:
+                # 步数用完但中途说过话：把最后一段当部分报告，别让主 agent 什么都拿不到
+                self._finish(
+                    record,
+                    STATUS_COMPLETED,
+                    result=_clip_report(
+                        seen_text
+                        + f"\n\n（到 {self._max_steps} 步上限才停下，以上是最后写出的内容，可能还没总结完。）"
+                    ),
+                )
             else:
                 self._finish(record, STATUS_FAILED, error=outcome.problem or "子 agent 没跑完。")
         except BaseException as error:  # 取消、请求失败、线程里的意外
@@ -367,7 +411,7 @@ class SubAgentManager:
     ) -> dict[str, Any]:
         """worker 的一次请求。取消事件跟着进 model.py，等锁的时候也能停。"""
         if self._stats is not None:
-            self._stats.record_request()
+            self._stats.record_request("subagent")
         data = self._model.call(messages, system, tools, record.cancel)
         if self._stats is not None:
             self._stats.record_usage(data.get("usage"))
@@ -502,6 +546,17 @@ def format_reports(records: list[dict[str, Any]]) -> str:
             lines.append("关闭请求之后没有再继续调查，没有报告。")
         sections.append("\n".join(lines))
     return "\n\n".join(sections)
+
+
+def _clip_report(text: str) -> str:
+    """报告进主上下文之前截到上限；截断要明说，不静默丢后半段。"""
+    text = str(text or "").strip()
+    if len(text) <= WORKER_MAX_REPORT_CHARS:
+        return text
+    return (
+        text[:WORKER_MAX_REPORT_CHARS]
+        + f"\n…（报告超过 {WORKER_MAX_REPORT_CHARS} 字符上限，后面的部分没有带回主 agent）"
+    )
 
 
 def _tool_result(call: dict[str, Any], text: str, is_error: bool) -> dict[str, Any]:

@@ -131,7 +131,9 @@ def system_prompt(rules: RulesSnapshot | None = None) -> str:
 7. 不要执行破坏性命令（删库、格式化、git push），除非用户明确要求。
 8. 需要同时查几件不相干的事、或者一段排查可以甩出去时，用 spawn_agent 派只读子 agent：
    它有自己的上下文、看不到这轮对话，只能用 read_file / glob / grep，最多 {MAX_CONCURRENT} 个同时跑。
-   任务要写清楚查什么、要什么证据；改代码、跑命令仍然只能由你来做。
+   一次只派一个小任务：一个问题、一个目录或一个符号；范围大就拆成几次派，
+   不要把整个仓库或整份文件交给一个子 agent。任务里写清楚查什么、要什么证据；
+   它的步数和输出都有限，任务越宽越容易查一半就停。改代码、跑命令仍然只能由你来做。
 9. 用 wait_agent 收子 agent 的报告（一次可以等多个），跑偏了用 close_agent 停掉，
    list_agents 看现在都有谁、什么状态。
 10. 一回合结束时还在跑的子 agent 会被自动等完，报告交回给你写最终答复；
@@ -174,6 +176,9 @@ class Session:
     memory: MemoryManager | None = None
     # 注入集合：哪些记忆块还在当前上下文里、哪些版本已经发过。
     memory_context: MemoryContext = field(default_factory=MemoryContext)
+    # 恢复出来的会话只带对话文字；中断后对齐内存时也要按这个视图重建，
+    # 不能突然把旧工具调用和记忆注入块塞回来。
+    restored_conversation: bool = False
     store: SessionStore | None = None
     record: SessionLog | None = None
     # 上下文预算：窗口 - 输出预留。第一次用到时才算，测试里可以直接换成小窗口。
@@ -238,7 +243,7 @@ class SessionRecorder:
         self.log.append(session_store.tool_result_record(self.turn, result))
 
     def memory(self, block: Block) -> None:
-        """一块追加进上下文的项目记忆：正文和来源版本一起写，恢复时原样重放。"""
+        """一块追加进上下文的项目记忆：正文和来源版本一起写进日志，追溯得到。"""
         self.log.append(
             session_store.memory_inject_record(self.turn, block.text, block.items)
         )
@@ -363,17 +368,24 @@ def _open_history(session: Session, session_id: str) -> History | None:
     session.record = log
     if old is not None:
         old.close()
-    # 注入集合跟着历史一起回来：恢复不重新筛选，下一轮才加载当前记忆
-    session.memory_context.load(history.memory_blocks)
+    # 恢复出来的情境只有对话文字：注入集合清空，下一轮按当前记忆重新筛选；
+    # 历史整份换过，旧用量锚点也不再对应任何现存内容。
+    session.memory_context.reset()
+    session.context_anchor = None
+    session.restored_conversation = True
     return history
 
 
 def _resume_into(session: Session, messages: list[dict[str, Any]], session_id: str) -> bool:
-    """恢复一条会话：换掉 messages、清空计划和子 agent，先显示历史再等用户输入。"""
+    """恢复一条会话：换掉 messages、清空计划和子 agent，先显示历史再等用户输入。
+
+    恢复的只是对话文字（用户问题和 assistant 回答）：旧工具调用和结果不回放，
+    记忆注入块也不回放，下一轮需要时重新执行或重新筛选。
+    """
     history = _open_history(session, session_id)
     if history is None:
         return False
-    messages[:] = history.messages
+    messages[:] = history.conversation
     session.plan.reset()
     session.subagents.reset()
     _print_history(history, session.record.path if session.record is not None else None)
@@ -416,21 +428,44 @@ def _persist_recovery(log: SessionLog | None, history: History) -> None:
     _line("（未完成那一轮的恢复标记已写回会话文件：再次恢复结果相同，不会重复执行工具）")
 
 
-def _print_history(history: History, path: Path | None = None) -> None:
-    """把恢复出来的完整对话打印一遍；thinking 和内部提示不打印。"""
+def _print_history(history: History, path: Path | None = None, *, conversation_only: bool = True) -> None:
+    """把恢复出来的对话打印一遍。
+
+    conversation_only 为真时只显示用户问题、assistant 回答和轮次状态：
+    thinking、工具调用与结果、内部提示、记忆注入、压缩标记都不展开。
+    """
     identifier = str(history.header.get("id") or "?")
     created = _short_time(str(history.header.get("created_at") or ""))
     _line(f"● 恢复会话 {identifier} · {len(history.turns)} 轮 · 创建于 {created}")
     if path is not None:
         _line(f"（完整记录：{path}）")
+    hidden = {"call", "result", "status", "internal", "memory", "compact"}
+    if conversation_only:
+        skipped = sum(
+            1 for view in history.turns for item in view.items if item.kind in hidden
+        )
+        if skipped:
+            _line(
+                f"（恢复只回放对话文字：{skipped} 条工具调用/结果、内部提示或记忆注入没有展开；"
+                "需要时重新执行或重新读取）"
+            )
     _line()
     if not history.turns:
         _line("（这个会话还没有内容）")
         return
     for view in history.turns:
+        visible = [
+            item
+            for item in view.items
+            if not (conversation_only and item.kind in hidden)
+        ]
         _line(f"── 第 {view.turn} 轮 · {OUTCOME_LABEL.get(view.outcome, view.outcome)} ──")
         _line()
-        for item in view.items:
+        if not visible:
+            _line("（这一轮没有可回放的对话文字）")
+            _line()
+            continue
+        for item in visible:
             _print_history_item(item)
 
 
@@ -803,10 +838,15 @@ def _abort_turn(
         history = session_history.rebuild(log.read())
     except SessionError:
         return
-    messages[:] = history.messages
+    if session.restored_conversation:
+        # 这一场是从恢复的对话视图接着聊的：对齐时也只用文字，别把旧工具块塞回来
+        messages[:] = history.conversation
+        session.memory_context.reset()
+    else:
+        messages[:] = history.messages
+        session.memory_context.load(history.memory_blocks)
     # 历史刚被整份换过，旧锚点不再对应任何现存内容；注入集合跟着恢复出来的历史走
     session.context_anchor = None
-    session.memory_context.load(history.memory_blocks)
     if history.unfinished_turn is None:
         return
     try:
@@ -1088,6 +1128,7 @@ def repl(
             messages.clear()
             session.plan.reset()
             session.memory_context.reset()  # 注入集合清空；项目记忆本身不动
+            session.restored_conversation = False
             if started and session.record is not None:
                 _line(
                     f"（已开新会话 {session.record.id}：历史和计划都已清空，"
@@ -1240,7 +1281,8 @@ def main(argv: list[str] | None = None) -> int:
         history = _open_history(session, args.resume)
         if history is None:
             return 2
-        messages = history.messages
+        # 只恢复对话文字：工具调用和结果不回放，避免把一长串过期证据带回上下文
+        messages = history.conversation
     else:
         started, problem = _start_new_session(session)
         if not started:
