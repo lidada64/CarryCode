@@ -30,6 +30,9 @@ class SessionStats:
     output_tokens: int = 0
     tool_calls: Counter[str] = field(default_factory=Counter)
     tool_errors: int = 0
+    # 请求按用途分开记：主对话、子 agent、压缩摘要、记忆筛选/提取/整理。
+    # 总数仍然是 requests；分项只为在报告里标明钱花在哪。
+    requests_by_purpose: Counter[str] = field(default_factory=Counter)
     # 子 agent 在自己的线程里也记请求和 tokens，所以计数要加锁
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -45,10 +48,11 @@ class SessionStats:
     def total_tool_calls(self) -> int:
         return sum(self.tool_calls.values())
 
-    def record_request(self) -> None:
-        """记一次请求（主 agent 和子 agent 都算，见 README 的会话报告一节）。"""
+    def record_request(self, purpose: str = "main") -> None:
+        """记一次请求（主 agent、子 agent 和辅助请求都算，见 README 的会话报告一节）。"""
         with self._lock:
             self.requests += 1
+            self.requests_by_purpose[purpose or "main"] += 1
 
     def record_usage(self, usage: Any) -> None:
         """累加一次模型请求的 usage 块；缺字段就当 0。"""
@@ -97,6 +101,11 @@ def build_markdown(stats: SessionStats) -> str:
         f"| 时长 | {_fmt_duration(stats.elapsed)} |",
         f"| 任务轮数 | {stats.turns} |",
         f"| 模型请求（含子 agent） | {stats.requests} |",
+    ]
+    memory_requests = stats.requests_by_purpose.get("memory", 0)
+    if memory_requests:
+        lines.append(f"| 其中：记忆筛选/提取/整理 | {memory_requests} |")
+    lines += [
         "",
         "## 算力",
         "",
