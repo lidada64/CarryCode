@@ -32,6 +32,7 @@
     subagents.py       子 agent：记录、线程、等待、关闭、报告拼装
     plan.py            计划状态：存和校验（PlanManager）
     plan_context.py    把最新清单拼进 system（with_plan_context）
+    rules.py           固定规则：项目定位、CaAgent.md 发现与渲染（RuleManager）
     skills.py          本地 Skill：扫描、校验、快照、按需加载（SkillManager）
     skill_context.py   把 Skill 目录拼进 system（with_skill_context）
     hooks.py           生命周期钩子：session_start / session_end
@@ -68,6 +69,7 @@ from .permissions import Permissions
 from .plan import PlanManager, format_plan
 from .plan_context import with_plan_context
 from .render import clip_output, render_markdown, rich_available
+from .rules import RuleManager, RulesSnapshot
 from .session_history import History
 from .session_report import SessionStats, make_session_report_hook
 from .session_store import SessionError, SessionLog, SessionStore
@@ -105,15 +107,17 @@ def _render(text: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def system_prompt() -> str:
+def system_prompt(rules: RulesSnapshot | None = None) -> str:
     shell = "cmd" if sys.platform == "win32" else "sh"
+    block = rules.render() if rules is not None else ""
+    project_rules = f"{block}\n\n" if block else ""
     return f"""你是 CarryCode，一个跑在用户本机终端里的编程助手。
 
 当前环境：
 - 工作区：{Path.cwd()}
 - 系统：{sys.platform}（命令通过 {shell} 执行）
 
-规则：
+{project_rules}规则：
 1. 与用户交流用中文；命令、路径、代码、文件内容保持原样，不要翻译。
 2. 看文件用 read_file（带行号，一次没读完就用 offset 接着读），按名字找文件用 glob，
    按内容搜用 grep；不要用 bash 的 type / cat / dir / findstr 代替它们。
@@ -155,6 +159,9 @@ class Session:
     skills: SkillManager
     subagents: SubAgentManager
     stats: SessionStats
+    # 固定规则：每轮开头 refresh 一次，主步骤、收尾、子 agent 共用这一份快照。
+    # 没有装配（测试只关心别的功能）时保持 None，这一轮就不带项目规则。
+    rules: RuleManager | None = None
     store: SessionStore | None = None
     record: SessionLog | None = None
     # 上下文预算：窗口 - 输出预留。第一次用到时才算，测试里可以直接换成小窗口。
@@ -630,6 +637,10 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
     turn = session.subagents.begin_turn()
     catalog = session.skills.refresh()
     session.subagents.set_catalog(catalog)
+    # 规则也在轮首取一份快照：主步骤、收尾、综合、这一轮起的子 agent 用的是同一份，
+    # 中途改文件要到下一轮才生效。
+    rules = session.rules.refresh() if session.rules is not None else None
+    session.subagents.set_rules(rules.render() if rules is not None else "")
 
     log = session.record
     recorder = SessionRecorder(log, log.begin_turn()) if log is not None else None
@@ -641,10 +652,10 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
         if recorder is not None:
             recorder.message(user_message)
         session_history.append_message(messages, user_message)
-        outcome, held = _main_steps(messages, session, turn, catalog, recorder)
+        outcome, held = _main_steps(messages, session, turn, catalog, rules, recorder)
         # 压缩放在收尾之前：收尾可能还要再发一次请求，先压完那次请求会轻松些
         maybe_compact(messages, session, recorder)
-        code = _wrap_up(messages, session, turn, outcome, held, recorder)
+        code = _wrap_up(messages, session, turn, outcome, held, rules, recorder)
         if recorder is not None:
             # 撞到步数上限的轮次哪怕收尾成功，也只算“消息完整、任务没做完”。
             finished = code == 0 and not outcome.exhausted
@@ -690,6 +701,7 @@ def _main_steps(
     session: Session,
     turn: int,
     catalog: Catalog,
+    rules: RulesSnapshot | None = None,
     recorder: SessionRecorder | None = None,
 ) -> tuple[agent_loop.Outcome, list[str]]:
     """主 agent 的常规回合：跑到模型收尾，或者用满 MAX_STEPS。
@@ -697,7 +709,7 @@ def _main_steps(
     模型准备收尾的那段文本先压着不发（held）：这一回合还有子 agent 没交报告的话，
     等收齐了再让它综合；没有的话当场就发。
     """
-    base = system_prompt()
+    base = system_prompt(rules)
     held: list[str] = []
 
     def system(step: int) -> str:
@@ -742,6 +754,7 @@ def _wrap_up(
     turn: int,
     outcome: agent_loop.Outcome,
     held: list[str],
+    rules: RulesSnapshot | None = None,
     recorder: SessionRecorder | None = None,
 ) -> int:
     """回合收尾：收子 agent 的报告，必要时再请求一次综合。
@@ -756,7 +769,7 @@ def _wrap_up(
     """
     if not session.subagents.has_pending(turn):
         if outcome.exhausted:
-            answer = _conclude_turn(messages, session, recorder)
+            answer = _conclude_turn(messages, session, rules, recorder)
             if answer:
                 _show_held(held)
                 _line(
@@ -784,7 +797,7 @@ def _wrap_up(
             answer = agent_loop.synthesize(
                 messages,
                 request=session.request,
-                system=with_plan_context(system_prompt(), session.plan),
+                system=with_plan_context(system_prompt(rules), session.plan),
                 report_text=report_text,
                 record=recorder,
             )
@@ -814,6 +827,7 @@ def _show_held(held: list[str]) -> None:
 def _conclude_turn(
     messages: list[dict[str, Any]],
     session: Session,
+    rules: RulesSnapshot | None = None,
     recorder: SessionRecorder | None = None,
 ) -> str:
     """步数用完、又没有子 agent 报告要收：再要一次不带工具的结论。
@@ -824,7 +838,7 @@ def _conclude_turn(
         return agent_loop.conclude(
             messages,
             request=session.request,
-            system=with_plan_context(system_prompt(), session.plan),
+            system=with_plan_context(system_prompt(rules), session.plan),
             record=recorder,
         )
     except SessionError:
@@ -1045,6 +1059,9 @@ def main(argv: list[str] | None = None) -> int:
     plan = PlanManager()
     update_plan.bind(plan)
 
+    # 固定规则：项目根在构造时算一次。每轮开头 refresh，内容变了才在终端说一声。
+    rules = RuleManager(workspace=Path.cwd(), emit=_line)
+
     stats = SessionStats(model=config["model"], workspace=str(Path.cwd()))
     model = Model(config)
     # 子 agent 和主 agent 共用这一份 Model（也就共用一把请求锁），
@@ -1066,6 +1083,7 @@ def main(argv: list[str] | None = None) -> int:
         skills=skills,
         subagents=subagents,
         stats=stats,
+        rules=rules,
         store=store,
     )
 

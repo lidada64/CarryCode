@@ -76,11 +76,18 @@ STATUS_LABELS = {
 DEFAULT_WAIT_MS = 30_000
 
 
-def worker_system(workspace: str, catalog: skills.Catalog | None = None) -> str:
+def worker_system(workspace: str, catalog: skills.Catalog | None = None, rules_text: str = "") -> str:
     """worker 的 system：只读、只干交给它的那一件事、最后交一份带证据的报告。
 
     catalog 是这一轮的白名单视图：只写名字和简介，正文由 load_skill 按需读。
+    rules_text 是主 agent 这一轮的固定规则快照：子 agent 继承规则，但不因此
+    获得任何新的执行能力——只读限制和工具白名单照旧。
     """
+    inheritance = (
+        f"\n以上规则也约束你的做法，但不改变你的只读限制和工具白名单。\n"
+        if rules_text.strip()
+        else ""
+    )
     prompt = f"""你是 CarryCode 派出的只读子 agent，只做调查，不改代码。
 
 当前环境：
@@ -93,6 +100,8 @@ def worker_system(workspace: str, catalog: skills.Catalog | None = None) -> str:
 4. 最后给一份简短报告：结论、证据（路径:行号）、还没搞清的地方。
 5. 不要说改过任何文件——改代码是主 agent 的事。用中文写。
 """
+    if rules_text.strip():
+        prompt = f"{prompt}\n{rules_text}{inheritance}"
     view = catalog if catalog is not None else skills.Catalog()
     return with_worker_skill_context(prompt, view)
 
@@ -105,6 +114,7 @@ class _Record:
     task: str
     turn: int
     catalog: skills.Catalog = field(default_factory=skills.Catalog)
+    rules_text: str = ""
     status: str = STATUS_RUNNING
     result: str = ""
     error: str = ""
@@ -138,6 +148,7 @@ class SubAgentManager:
         self._next_id = 0
         self._turn = 0
         self._worker_catalog = skills.worker_catalog(skills.Catalog(), WORKER_SKILL_NAMES)
+        self._rules_text = ""
         self._reported_missing: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -168,6 +179,11 @@ class SubAgentManager:
         for problem in fresh:
             self._emit(f"⚠ Skill：{problem}")
 
+    def set_rules(self, rules_text: str) -> None:
+        """主 agent 这一轮的固定规则快照。本轮起的 worker 都用它，之后改规则不影响在跑的。"""
+        with self._lock:
+            self._rules_text = str(rules_text or "")
+
     # ------------------------------------------------------------------
     # 给工具用的四个动作
     # ------------------------------------------------------------------
@@ -190,6 +206,7 @@ class SubAgentManager:
                 task=task,
                 turn=self._turn,
                 catalog=self._worker_catalog,
+                rules_text=self._rules_text,
             )
             self._records[record.agent_id] = record
             snapshot = self._public(record)
@@ -316,7 +333,7 @@ class SubAgentManager:
 
     def _run(self, record: _Record) -> None:
         try:
-            prompt = worker_system(self._workspace, record.catalog)
+            prompt = worker_system(self._workspace, record.catalog, record.rules_text)
             messages: list[dict[str, Any]] = [
                 {"role": "user", "content": [{"type": "text", "text": record.task}]}
             ]
