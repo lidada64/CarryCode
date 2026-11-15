@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from carrycode import __main__ as cli
+from carrycode import plan_context
 from carrycode.permissions import Permissions, Request
 from carrycode.plan import PlanManager
 from carrycode.session_report import SessionStats
@@ -92,7 +93,7 @@ class SkillTurnFixture(unittest.TestCase):
             read_roots=self.skills.roots,
         )
         self.plan = PlanManager()
-        update_plan.bind(self.plan)
+        update_plan.bind(self.plan, plan_context.render_result)
         self.stats = SessionStats(model=CONFIG["model"], workspace=str(self.workspace))
 
     def tearDown(self) -> None:

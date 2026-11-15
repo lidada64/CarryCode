@@ -1,7 +1,8 @@
-"""把 Skill 目录放进模型请求。
+"""Skill 目录那一段的措辞：主 agent 一份，子 agent 一份白名单版本。
 
-和 plan_context.py 一个路子：每轮从快照现拼，不是建目录时拼一次，也不进 messages。
-只给第一层（名字 + 简介）；正文由 load_skill 在模型需要时读——启动时不注入任何正文。
+这里只负责「目录摘要 + 用法纪律」这段文字，不负责拼 system——具名 section 和
+顺序都在 prompt.py，组装时把这里的返回值放进去。目录为空时返回空字符串：
+没有可加载的 Skill，就不占 system 的位置，也不提一个不存在的功能。
 
 主 agent 和子 agent 各用一份：子 agent 看到的是白名单视图，措辞也得跟着变，
 否则它不知道自己为什么只能看到这两个。
@@ -26,18 +27,18 @@ WORKER_SKILL_RULES = (
 )
 
 
-def with_skill_context(system: str, catalog: Catalog) -> str:
-    """返回这一份请求要用的 system。目录为空就原样返回，不塞一句废话。"""
+def skill_section(catalog: Catalog) -> str:
+    """主 agent 的目录段。目录为空就返回空字符串，不塞一句废话。"""
     if not catalog.skills:
-        return system
+        return ""
     return (
-        f"{system}\n\n本地 Skill（只有名字和简介，需要时用 load_skill 读正文）：\n"
+        f"本地 Skill（只有名字和简介，需要时用 load_skill 读正文）：\n"
         f"{catalog.summary()}\n\n{SKILL_RULES}"
     )
 
 
-def with_worker_skill_context(system: str, catalog: Catalog) -> str:
+def worker_skill_section(catalog: Catalog) -> str:
     """子 agent 的那一份：清单已经筛过白名单，措辞也按白名单说。"""
     if not catalog.skills:
-        return system
-    return f"{system}\n\n可加载的 Skill（子 agent 白名单）：\n{catalog.summary()}\n\n{WORKER_SKILL_RULES}"
+        return ""
+    return f"可加载的 Skill（子 agent 白名单）：\n{catalog.summary()}\n\n{WORKER_SKILL_RULES}"

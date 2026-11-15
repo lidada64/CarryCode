@@ -2,7 +2,7 @@
 
 一个尽量小的终端 agent loop：核心只用 Python 标准库，Skill 发现用 PyYAML。模型可以调用 12 个工具（`bash` / `read_file` / `write_file` / `edit_file` / `glob` / `grep` / `update_plan` / `load_skill`，再加 4 个管理只读子 agent 的工具），看结果，再决定下一步；需要同时查几件事时，它还能派只读子 agent 出去。
 
-除了每轮追加的会话文件，还有两层跨轮、跨会话的东西：项目里的 `CaAgent.md` 固定规则，和按项目隔离、存在用户目录里的项目记忆。计划、子 agent 记录仍然只在内存里。入口在 `carrycode/__main__.py`，请求在 `carrycode/model.py`，循环在 `carrycode/agent_loop.py`，会话文件的读写与恢复在 `carrycode/session_store.py` 和 `carrycode/session_history.py`，压缩在 `carrycode/compact.py`，子 agent 在 `carrycode/subagents.py`，工具都在 `carrycode/tools/` 下（一个工具一个文件），审批在 `carrycode/permissions.py`，本地 Skill 在 `carrycode/skills.py`（发现与加载）和 `carrycode/skill_context.py`（拼进 system），固定规则在 `carrycode/rules.py`，项目记忆在 `carrycode/memory.py`（存储、筛选、提取、整理）和 `carrycode/memory_context.py`（注入块与版本）。
+除了每轮追加的会话文件，还有两层跨轮、跨会话的东西：项目里的 `CaAgent.md` 固定规则，和按项目隔离、存在用户目录里的项目记忆。计划状态、子 agent 记录仍然只在内存里（计划快照会随压缩快照落盘）。入口在 `carrycode/__main__.py`，请求在 `carrycode/model.py`，循环在 `carrycode/agent_loop.py`，会话文件的读写与恢复在 `carrycode/session_store.py` 和 `carrycode/session_history.py`，压缩在 `carrycode/compact.py`，子 agent 在 `carrycode/subagents.py`，工具都在 `carrycode/tools/` 下（一个工具一个文件），审批在 `carrycode/permissions.py`，system 组装在 `carrycode/prompt.py`，本地 Skill 在 `carrycode/skills.py`（发现与加载）和 `carrycode/skill_context.py`（目录段），固定规则在 `carrycode/rules.py`，项目记忆在 `carrycode/memory.py`（存储、筛选、提取、整理）和 `carrycode/memory_context.py`（注入块与版本）。
 
 ## 跑起来
 
@@ -89,11 +89,31 @@ ANTHROPIC_MODEL=deepseek-v4-flash
 
 ## 它怎么工作
 
-1. 把任务、系统提示、12 个工具的定义发给模型；
+1. 每轮开头组装一次系统提示（`prompt.py`），和任务、12 个工具的定义一起发给模型；
 2. 模型返回 `tool_use` 就交给 `dispatch()`：查名字、跑函数、把结果变成 `tool_result` 回传；
 3. 重复直到 `stop_reason` 不是 `tool_use`，打印最终回答；一回合最多 12 次模型请求，用满后再要一次不带工具的收尾请求（不计入这 12 次）。
 
 assistant 的原始 content blocks（含 thinking）原样进历史——DeepSeek 的 Anthropic 兼容端点要求这样回传。
+
+### 系统提示怎么组装
+
+system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原样复用；下一轮按当时的环境、`CaAgent.md`、Skill 目录重新组装。五个 section 顺序固定，空的那段直接不出现：
+
+| 顺序 | section | 内容 |
+|---|---|---|
+| 1 | `identity` | 身份和语言风格（解释用中文，代码与路径保持原样） |
+| 2 | `work_rules` | 工具用法、审批、计划规则、子 agent 约束、项目记忆优先级 |
+| 3 | `environment` | 工作区、操作系统、命令走 `cmd` 还是 `sh` |
+| 4 | `project_rules` | 本回合的 `CaAgent.md` 快照（见下面的「固定规则」） |
+| 5 | `skill_catalog` | Skill 的名字、来源、简介；正文按需 `load_skill`（见「Skill」） |
+
+工具 schema 继续走 API 的 `tools` 字段，不复制进提示词。主 agent 和这一轮起的子 agent 用同一份规则与目录快照（子 agent 是白名单视图），但子 agent 的 system 是另一套 section：只读、只能用 `read_file` / `glob` / `grep` / `load_skill`，看不到 `bash`、`spawn_agent` 这些说明。
+
+**计划不在 system 里**。计划每一步都可能变，放进 system 等于每一步换一次请求开头，同一条用户提示的前后两份请求还会收到不同的固定指令。现在 system 只有稳定规则，计划以快照形式出现在消息里：`update_plan` 的结果就是最新完整清单；压缩、恢复或回退让上下文里少了当前快照时，下一份请求之前补一份（见下面的「计划」）。
+
+同一份快照重复组装逐字相同；system 的变化只来自环境、规则文件或 Skill 目录的变化，且都在下一轮生效。这里不承诺服务端一定命中前缀缓存：命中取决于实际服务，设计上只保证「同一回合内 system 不变、历史只追加」。
+
+恢复和压缩之后都按冷启动算。恢复只回放对话文字，原来的工具调用、工具结果和内部上下文不在新请求里，前缀从第一处缺失就断开，跟计划恢不恢复无关；压缩换掉整段历史，同理。
 
 ### 会话保存与恢复
 
@@ -141,7 +161,7 @@ assistant 的原始 content blocks（含 thinking）原样进历史——DeepSee
 - 展示按文件顺序、按轮次拼出用户问题、assistant 文本、工具名 + 入参、工具结果原文。恢复会话时只显示用户问题和 assistant 回答，工具调用、结果、内部提示和记忆注入都不展开；完整记录仍然在 JSONL 里。
 - 最后一个没有 `turn_end` 的轮次算未完成：已经记下的内容全部保留。有 `tool_start` 没结果的调用标成“结果未知，可能已产生副作用”，没有 `tool_start` 的调用标成“未执行”；状态写进 `recovery` 记录，中断轮次另写 `turn_end(interrupted)`。恢复的模型上下文只回放对话文字，不再拼这些合成结果，警告照旧打印。
 - 第一次恢复会把恢复标记写回文件；再次恢复结果一样，不会重复执行工具。恢复本身不发请求、不执行工具。
-- 恢复只恢复对话：计划清空、子 agent 不重启、审批的临时决定不恢复。system、计划、Skill 目录都按当前环境重新生成，不承诺逐字重放当时的请求。
+- 恢复只恢复对话：计划清空、子 agent 不重启、审批的临时决定不恢复。system 按当前环境、规则和 Skill 目录重新组装；计划从空清单开始，旧快照不会从历史里被当成当前计划。不承诺逐字重放当时的请求。
 - 恢复只回放对话文字：用户问过什么、assistant 当时怎么答的。工具调用、工具结果、thinking、内部提示和记忆注入块都不回放；需要时重新执行或重新读取。
 - 中断那一轮的工作区副作用仍然要用户自己检查：日志和 `recovery` 里写着哪些调用可能已经开始执行。
 - 文件末尾如果是半行（进程写一行的中途被杀），打开时先把它抄到 `<id>.jsonl.broken-tail`，再把主文件截到最后一个换行；中间损坏、未知版本、ID 对不上则停止恢复并报行号，不猜着跳过。
@@ -164,6 +184,7 @@ assistant 的原始 content blocks（含 thinking）原样进历史——DeepSee
 - 摘要按七段写，第一段是原始目标；摘要消息开头注明「前面的内容已不在上下文里，需要时重新读取，不要凭印象推断」
 - 压完校验：必须更短、首条是 user、不能新造孤立的工具配对
 - 旧的记忆注入块先按结构化记录剔除，不进摘要也不留在尾段；本轮仍然有效的那块重新放在摘要之后（见「项目记忆」）
+- 压完检查当前计划：摘要把最后一份计划快照压掉时补一份在尾段之后，跟压缩快照一起落盘（见「计划」）
 
 摘要那一次请求也走同一把请求锁和同一份统计，但不碰上下文锚点：它发的是一段临时提示，不能当成「当前上下文有多大」的证据。记忆的筛选、提取、整理请求走同一条路（`track_context=False`），报告里单独记一项。
 
@@ -189,13 +210,15 @@ assistant 的原始 content blocks（含 thinking）原样进历史——DeepSee
 |---|---|---|
 | `PlanManager` | `carrycode/plan.py` | 存清单、校验、通知订阅者 |
 | `update_plan` | `carrycode/tools/update_plan.py` | 模型改清单的唯一入口 |
-| `with_plan_context` | `carrycode/plan_context.py` | 把最新清单拼进这一次请求的 system |
+| `plan_context` | `carrycode/plan_context.py` | 快照长什么样、历史里有没有、下一次请求前要不要补 |
 
 模型每次提交**完整清单**：已有条目带上原来的 `id`，新条目不带 `id`；同一时间最多一个 `in_progress`；空数组表示清空。不认识的 `id`、缺 `title`、`status` 写错都会被拒，而且拒的时候内部状态一个字段都不动。
 
-清单**不塞进 messages**：每次调用模型前重新读一份快照拼到 system 末尾。所以历史保持只追加（前缀缓存还能用），压缩掉多少也不影响清单，会话日志里也不会越积越多旧副本。
+计划**不进 system**。`update_plan` 成功且真的改了清单时，工具结果就是最新的完整快照：稳定 ID、标题、状态、进度，外加「以此最新快照为准」的标记。提交的内容和现状一样时，结果只说「计划没有变化」，不额外产生一份快照；清空时给一条清空标记。
 
-计划只活在内存里：`/new` 一起清空；`--resume` 也只恢复对话，不恢复计划。没有计划时，一条用户提示进来的第一份请求会带一句"当前没有计划。多步骤任务可使用 update_plan；简单任务直接执行。"，之后同一轮不再重复。
+计划也可能从工具之外变化（压缩把快照压掉、恢复、回退、界面清理）。每次请求之前会话层比对「有效历史里最后一份快照」和当前计划：缺了或旧了才追加，空计划只有在需要覆盖旧计划时才补清空标记。追加永远落在一批完整 `tool_result` 之后（或用户提问之后），不会插进 `tool_use` 和结果中间；和上一条同角色时并成一条消息。
+
+计划只活在内存里：`/new` 一起清空；`--resume` 也只恢复对话，不恢复计划（恢复后从空清单开始）。压缩快照里会带着当前计划一起落盘，但恢复投影会把计划快照从对话视图里排除，旧计划不会被当成用户要求重新读一遍。
 
 界面要看进度就读 `PlanManager` 的快照（`/plan` 就是这么做的），不要去聊天记录里解析。
 
@@ -227,7 +250,7 @@ description: 熟悉一个陌生仓库的固定路线：先看入口，再读 REA
 
 | 层 | 什么时候进上下文 | 谁负责 |
 |---|---|---|
-| 名字 + 简介 | 每轮刷新后拼进 system 末尾 | `skill_context.py` |
+| 名字 + 简介 | 每轮刷新后放进 system 的 `skill_catalog` 段 | `skill_context.py` + `prompt.py` |
 | 正文 | 模型调用 `load_skill` 时从磁盘现读 | `skills.py` |
 | `references/`、`scripts/` | 模型按正文指引，用 `read_file` / `bash` 打开 | 现有工具 |
 
@@ -267,7 +290,7 @@ description: 熟悉一个陌生仓库的固定路线：先看入口，再读 REA
 <项目根>/…/<工作目录>/CaAgent.md        一路往下的各层目录
 ```
 
-项目根取最近的 Git 工作树根（`.git` 是目录或文件都认，worktree 也算）；没有 Git 时用启动时的工作目录。向上扫描止于项目根，不去读盘符根之类的无关父目录。规则拼进 system 的高优先级段落，但不会覆盖程序固定的安全约束和审批机制：该问的照样问，该拒的照样拒。子 agent 继承这一轮的规则，但不会因此获得新的执行能力。
+项目根取最近的 Git 工作树根（`.git` 是目录或文件都认，worktree 也算）；没有 Git 时用启动时的工作目录。向上扫描止于项目根，不去读盘符根之类的无关父目录。规则拼进 system 的第 4 段（环境之后、Skill 目录之前），但不会覆盖程序固定的安全约束和审批机制：该问的照样问，该拒的照样拒。子 agent 继承这一轮的规则，但不会因此获得新的执行能力。
 
 文件不存在、正文为空都正常跳过；存在但读不了、不是普通文件、单份超过 20,000 字符或整轮超过 60,000 字符，会报出路径和原因并跳过那一份，不静默丢掉要求。内容没变时渲染结果逐字相同，不会因为每轮重新读取就把服务端缓存的前缀弄失效。
 
@@ -454,7 +477,7 @@ Skill 的两个根目录是**只读范围**：`read_file` 读那里不弹审批�
 python -m unittest discover -s tests -t .
 ```
 
-现在有十九组：架构约束（工具层不许反向 import、工具顺序固定、每个工具都有说明和参数、空参数工具要登记）、审批判定（假 asker，断言问没问、允不允许；含 Skill 根目录的只读范围）、计划状态（整表替换、id 规则、订阅、重置）、计划的注入（空计划只提一句、有计划就带最新清单）、循环里的计划（假模型，断言每份请求带的是最新清单、空计划只催一次、注入不进历史）、`update_plan`（接参、错误结果、未绑定时的兜底）、子 agent（独立消息、共享请求锁、白名单、并发上限、等待/超时、关闭、自动收集与失败兜底、步数/输出上限的兜底报告、Ctrl-C 和 `/new` 清理、终端提示）、子 agent 工具（参数校验、未绑定兜底、JSON 结果）、Skill（frontmatter 解析与校验、项目级覆盖、同源重名、上限、路径与符号链接越界、刷新时机、白名单视图、终端事件）、循环里的 Skill（假模型，`load_skill → read_file` 链路、system 里只有目录没有正文、子 agent 白名单、读 Skill 目录不弹审批）、固定规则（Git 工作树定位、全局/项目/子目录优先级、稳定渲染、空文件与损坏文件、单份与整轮上限、每轮快照、综合与子 agent 接入）、项目记忆（条目与目录读写、原子替换、ID 与路径安全、state 进度、原始日志证据、跨压缩取原文、提取与更新、结构校验、阈值整理、模型筛选与关键词降级）、项目记忆的注入（块拼装与长度预算、同修订去重、新版替代旧版、memory_inject 记录与重放、压缩后摘要在前/记忆在后、恢复的注入集合）、循环里的记忆（真会话 + 假模型：轮后提取 → 次轮注入 → 压缩 → 重启恢复只带对话文字并重新注入 → 新会话复用，截断/失败不前进进度）、会话报告与钩子（不联网，断言统计和 markdown 拼得对）、渲染（纯文本兜底的结构与"不出 ANSI"）、会话文件（目录隔离、ID 校验、跨进程锁、半行隔离、中间损坏报行号、追加/读回）、恢复投影（合成记录：角色配对、中断占位、恢复记录幂等、压缩快照是否生效、结构错误、对话视图只留文字）、压缩（窗口表与环境变量覆盖、估算自校准、切口不拆工具对、压不成时整体放弃、落盘后重建一致、手动压缩必须补结束标记）、会话集成（真会话文件 + 假模型：保存后重建一字不差、保存失败不执行工具、Ctrl-C 保留半轮、`/sessions` `/resume` `/new`、`--resume` 和一次性任务）。
+现在有 21 个测试文件、428 条用例（跳过 3 条）：架构约束（工具层不许反向 import、工具顺序固定、每个工具都有说明和参数、空参数工具要登记）、审批判定（假 asker，断言问没问、允不允许；含 Skill 根目录的只读范围）、系统提示组装（section 顺序、主/子 agent 各自的规则、同一份快照逐字相同、空段省略）、计划状态（整表替换、id 规则、订阅、重置）、计划快照（渲染与标记、没变化、清空、历史里认快照、缺了才补、工具外变更）、循环里的计划（假模型，断言同一回合 system 不变、快照跟着 `update_plan` 结果走、不重复追加、不拆工具配对）、`update_plan`（接参、完整快照、错误结果、未绑定时的兜底）、子 agent（独立消息、共享请求锁、白名单、并发上限、等待/超时、关闭、自动收集与失败兜底、步数/输出上限的兜底报告、Ctrl-C 和 `/new` 清理、终端提示）、子 agent 工具（参数校验、未绑定兜底、JSON 结果）、Skill（frontmatter 解析与校验、项目级覆盖、同源重名、上限、路径与符号链接越界、刷新时机、白名单视图、终端事件）、循环里的 Skill（假模型，`load_skill → read_file` 链路、system 里只有目录没有正文、子 agent 白名单、读 Skill 目录不弹审批）、固定规则（Git 工作树定位、全局/项目/子目录优先级、稳定渲染、空文件与损坏文件、单份与整轮上限、每轮快照、综合与子 agent 接入）、项目记忆（条目与目录读写、原子替换、ID 与路径安全、state 进度、原始日志证据、跨压缩取原文、提取与更新、结构校验、阈值整理、模型筛选与关键词降级）、项目记忆的注入（块拼装与长度预算、同修订去重、新版替代旧版、memory_inject 记录与重放、压缩后摘要在前/记忆在后、恢复的注入集合）、循环里的记忆（真会话 + 假模型：轮后提取 → 次轮注入 → 压缩 → 重启恢复只带对话文字并重新注入 → 新会话复用，截断/失败不前进进度）、会话报告与钩子（不联网，断言统计和 markdown 拼得对）、渲染（纯文本兜底的结构与"不出 ANSI"）、会话文件（目录隔离、ID 校验、跨进程锁、半行隔离、中间损坏报行号、追加/读回）、恢复投影（合成记录：角色配对、中断占位、恢复记录幂等、压缩快照是否生效、结构错误、对话视图只留文字）、压缩（窗口表与环境变量覆盖、估算自校准、切口不拆工具对、压不成时整体放弃、落盘后重建一致、手动压缩必须补结束标记、压缩快照里保留当前计划）、会话集成（真会话文件 + 假模型：保存后重建一字不差、保存失败不执行工具、Ctrl-C 保留半轮、`/sessions` `/resume` `/new`、`--resume` 和一次性任务）。
 
 ## 文件
 
@@ -469,13 +492,14 @@ CarryCode\
 │  ├─ session_history.py   记录 → 模型 messages + 展示条目（纯内存投影）
 │  ├─ compact.py           上下文压缩：窗口预算、用量估算与自校准、摘要生成
 │  ├─ subagents.py         子 agent：记录、线程、等待/关闭、报告拼装
+│  ├─ prompt.py            system 组装：具名 section、主/子 agent 两套规则、快照
 │  ├─ plan.py              计划状态：PlanManager（存、校验、订阅）
-│  ├─ plan_context.py      把最新清单拼进 system（with_plan_context）
+│  ├─ plan_context.py      计划快照：渲染、认快照、下一次请求前要不要补
 │  ├─ rules.py             固定规则：项目根定位、CaAgent.md 发现与渲染（RuleManager）
 │  ├─ memory.py            项目记忆：存储、筛选、提取、更新、整理（MemoryManager）
 │  ├─ memory_context.py    记忆注入块：拼装、版本判定、压缩后重排（MemoryContext）
 │  ├─ skills.py            本地 Skill：扫描、校验、快照、按需加载（SkillManager）
-│  ├─ skill_context.py     把 Skill 目录拼进 system（with_skill_context）
+│  ├─ skill_context.py     Skill 目录那一段的措辞（主 / 子 agent 各一份）
 │  ├─ permissions.py       审批：三档模式 + 边界 + 记忆，十步判定链（不 print、不 input）
 │  ├─ hooks.py             生命周期钩子：session_start / session_end，出错不影响主流程
 │  ├─ render.py            回答的 markdown 渲染：rich 可用就排版，否则纯文本兜底
@@ -503,10 +527,11 @@ CarryCode\
 │  ├─ fixtures\skills\    两个样例：repo-orientation（带 references）、code-review
 │  ├─ test_architecture.py 架构约束：不许反向 import、顺序固定、安全账本
 │  ├─ test_permissions.py  审批：全程无终端，用假 asker 断言"问没问、允不允许"
+│  ├─ test_prompt.py       系统提示组装：section 顺序、两套规则、快照确定性
 │  ├─ test_plan.py         计划状态：整表替换、id 规则、订阅、重置
-│  ├─ test_plan_context.py 注入：空计划只提一句、有计划就带最新清单
-│  ├─ test_plan_loop.py    循环与对话框：假模型，断言每份请求的 system
-│  ├─ test_plan_tool.py    update_plan：接参、错误结果、未绑定时的兜底
+│  ├─ test_plan_context.py 计划快照：渲染、标记、没变化、清空、识别与补齐
+│  ├─ test_plan_loop.py    循环与对话框：假模型，断言同一回合的 system 与快照时序
+│  ├─ test_plan_tool.py    update_plan：接参、完整快照、错误结果、未绑定时的兜底
 │  ├─ test_subagents.py    子 agent：独立消息、共享锁、白名单、收尾、Ctrl-C 与 /new
 │  ├─ test_subagent_tools.py 四个管理工具：参数校验、未绑定兜底、JSON 结果
 │  ├─ test_skills.py       Skill：解析、优先级、冲突、上限、越界、刷新、白名单
@@ -528,6 +553,7 @@ CarryCode\
 ├─ docs\session-persistence-plan.md  会话持久化的施工计划与验收标准
 ├─ docs\compact-plan.md    上下文压缩的实现计划与取舍记录
 ├─ docs\memory-system-plan.md 固定规则与项目记忆的设计计划、实施进度
+├─ docs\system-prompt-assembly-plan.md 系统提示组装的设计计划与实施进度
 ├─ .env.example            密钥模板
 ├─ run-carrycode.cmd       一键启动，可在任意目录运行
 ├─ run-session-demo.cmd    会话保存/恢复演示（不联网、不需要 key）
@@ -560,7 +586,10 @@ CarryCode\
 - 记忆注入每轮最多 5 条、正文合计最多 20,000 字符（单条 8,000）；目录满了 200 条会先报出来，不会静默隐藏。上下文接近触发线时宁可本轮不注入，也不在一轮中途改写历史；压缩照旧在轮末做。
 - 提取和整理在轮后同步执行，各是一次不带工具的模型请求；失败只报诊断，进度停在原地下一轮重试，没有重试上限和告警。
 - 提取输入按轮次和字符上限分批：单轮原始记录超过单批上限时这一轮不提取，进度停在它前面，不会裁掉输入又把整段日志标成已处理。
-- 会话只保存对话：计划、子 agent、审批记忆都不恢复；system、计划、Skill 目录按当前环境重新生成，不保证和当时逐字相同。
+- 会话只保存对话：计划、子 agent、审批记忆都不恢复；system 每轮按当前环境、规则和 Skill 目录重新组装，不保证和当时逐字相同。
+- 计划快照只随压缩快照落盘；正常会话的计划快照不单独写会话记录，中断后从文件重建时丢了也不要紧，下一次请求之前会按当前内存状态补一份。
+- system 只放稳定内容，同一回合内逐字不变；规则文件或 Skill 目录一变，system 下一轮就变，历史前半段的前缀缓存要重新算。这里不承诺服务端一定命中缓存。
+- 计划快照会占上下文，也会参与压缩；它只保证「最后一份和当前计划一致」，不保证每次请求都重新发一遍。
 - 恢复只回放对话文字：旧工具调用和结果不回放，模型需要时会重新读取或重新执行；中断轮次的工作区副作用仍然只能靠 `recovery` 警告和用户自己检查。
 - 压缩只在轮次边界发生：轮内上下文涨满会直接把请求打回去，没有提前收尾，也没有请求被拒后的自动补救。
 - 压缩后总量大约在 5 万 token 上下（摘要加最近一段），和窗口大小无关；`MIN_KEEP_MESSAGES` 是保底，窗口很小时它会占掉大部分预算。

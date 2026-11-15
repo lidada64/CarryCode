@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from carrycode import __main__ as cli
-from carrycode import memory, session_history, session_store
+from carrycode import memory, plan_context, session_history, session_store
 from carrycode.permissions import Permissions
 from carrycode.plan import PlanManager
 from carrycode.session_report import SessionStats
@@ -79,7 +79,7 @@ class PersistenceFixture(unittest.TestCase):
 
         self.permissions = Permissions(mode="auto", workspace=self.workspace)
         self.plan = PlanManager()
-        update_plan.bind(self.plan)
+        update_plan.bind(self.plan, plan_context.render_result)
         self.skills = SkillManager(workspace=NO_SKILLS / "work", home=NO_SKILLS / "home")
         load_skill.bind(self.skills.load)
         self.stats = SessionStats(model=CONFIG["model"], workspace=str(self.workspace))

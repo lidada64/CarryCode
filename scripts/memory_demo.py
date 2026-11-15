@@ -37,7 +37,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from carrycode import compact, memory, session_history, session_store  # noqa: E402
+from carrycode import compact, memory, plan_context, session_history, session_store  # noqa: E402
 from carrycode import __main__ as cli  # noqa: E402
 from carrycode.permissions import Permissions  # noqa: E402
 from carrycode.plan import PlanManager  # noqa: E402
@@ -130,7 +130,7 @@ class FakeModel:
 def make_session(model: FakeModel, log: session_store.SessionLog) -> cli.Session:
     permissions = Permissions(mode="auto", workspace=WORKSPACE)
     plan = PlanManager()
-    update_plan.bind(plan)
+    update_plan.bind(plan, plan_context.render_result)
     skills = SkillManager(workspace=WORKSPACE, home=HOME / "skills")
     load_skill.bind(skills.load)
     stats = SessionStats(model="deepseek-flash", workspace=str(WORKSPACE))
@@ -239,11 +239,11 @@ def main() -> int:
         [item.label for item in snapshot.files] == ["全局", "项目根", "目录 src"],
         "三份 CaAgent.md 按「全局 → 项目根 → 子目录」排列",
     )
-    prompt = cli.system_prompt(snapshot)
+    prompt = cli.make_system(catalog=session.skills.catalog, rules=snapshot).render()
     check(
-        prompt.index("全局：用中文回答") < prompt.index("目录 src：改动前先读")
-        < prompt.index("规则：\n1."),
-        "规则落在 system 的高优先级段落，固定约束仍在后面",
+        prompt.index("规则：\n1.") < prompt.index("全局：用中文回答")
+        < prompt.index("目录 src：改动前先读"),
+        "稳定规则在前，项目规则按「全局 → 项目根 → 子目录」排在环境后面",
     )
 
     rule("二、第一轮：用户表达偏好，轮后提取出记忆")
@@ -289,7 +289,9 @@ def main() -> int:
         line("memory_inject 记录（来自会话文件）：")
         line("  " + json.dumps(injected[0], ensure_ascii=False)[:300])
         check(injected[0]["text"] == block, "记录里的正文就是实际发出去的那一块")
-    main_system = cli.system_prompt(session.rules.snapshot)
+    main_system = cli.make_system(
+        catalog=session.skills.catalog, rules=session.rules.snapshot
+    ).render()
     check("缩进用 tab" not in main_system, "记忆正文不进主 system，只追加在消息里")
 
     rule("四、继续跑，直到压缩：摘要后面仍然有记忆")

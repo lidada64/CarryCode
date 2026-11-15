@@ -72,7 +72,7 @@ delta_estimate = estimate(messages[length_old:])
 ratio          = 0.8 * ratio + 0.2 * (delta_actual / delta_estimate)
 ```
 
-样本太小（新增不到约 500 token）时跳过这次采样。system 每步会变（计划提示只在第一步出现），会给差值带进少量噪声，平滑能吸收。
+样本太小（新增不到约 500 token）时跳过这次采样。同一回合内 system 已经逐字不变（计划不再进 system，见 `prompt.py`），差值里的噪声只剩消息内容的估算误差。
 
 锚点有三个生命周期要处理：
 

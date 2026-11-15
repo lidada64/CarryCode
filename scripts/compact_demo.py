@@ -33,7 +33,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from carrycode import compact, session_history, session_store  # noqa: E402
+from carrycode import compact, plan_context, session_history, session_store  # noqa: E402
 from carrycode import __main__ as cli  # noqa: E402
 from carrycode.permissions import Permissions  # noqa: E402
 from carrycode.plan import PlanManager  # noqa: E402
@@ -119,7 +119,7 @@ def main() -> int:
     config = {"api_key": "demo", "base_url": "https://demo.invalid", "model": "deepseek-flash"}
     permissions = Permissions(mode="auto", workspace=WORKSPACE)
     plan = PlanManager()
-    update_plan.bind(plan)
+    update_plan.bind(plan, plan_context.render_result)
     skills = SkillManager(workspace=WORKSPACE / ".carrycode/empty", home=DEMO_ROOT / "empty-skills")
     load_skill.bind(skills.load)
     stats = SessionStats(model=config["model"], workspace=str(WORKSPACE))

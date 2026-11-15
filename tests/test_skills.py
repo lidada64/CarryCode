@@ -21,8 +21,8 @@ from carrycode import skills
 from carrycode.skill_context import (
     SKILL_RULES,
     WORKER_SKILL_RULES,
-    with_skill_context,
-    with_worker_skill_context,
+    skill_section,
+    worker_skill_section,
 )
 from carrycode.tools import TOOLS
 from carrycode.tools import load_skill as load_skill_tool
@@ -518,30 +518,41 @@ class ManagerTest(TempSkills):
 
 
 class ContextTest(TempSkills):
-    def test_empty_catalog_keeps_the_system_verbatim(self):
-        system = "你是 CarryCode。"
-        self.assertEqual(with_skill_context(system, skills.Catalog()), system)
-        self.assertEqual(with_worker_skill_context(system, skills.Catalog()), system)
+    def test_empty_catalog_yields_an_empty_section(self):
+        self.assertEqual(skill_section(skills.Catalog()), "")
+        self.assertEqual(worker_skill_section(skills.Catalog()), "")
 
-    def test_main_context_lists_descriptions_but_no_body(self):
+    def test_main_section_lists_descriptions_but_no_body(self):
         self.install_fixture("code-review")
         catalog = self.scan()
 
-        system = with_skill_context("你是 CarryCode。", catalog)
-        self.assertIn("code-review（项目级）", system)
-        self.assertIn("审查一段改动", system)
-        self.assertNotIn("# 代码审查", system, "启动时不注入正文")
-        self.assertIn(SKILL_RULES, system)
+        section = skill_section(catalog)
+        self.assertIn("code-review（项目级）", section)
+        self.assertIn("审查一段改动", section)
+        self.assertNotIn("# 代码审查", section, "启动时不注入正文")
+        self.assertIn(SKILL_RULES, section)
 
-    def test_worker_context_states_the_whitelist(self):
+    def test_a_body_only_change_keeps_the_catalog_section_identical(self):
+        path = write_skill(self.project_root, "live", description="固定简介", body="# 第一版\n")
+        manager = skills.SkillManager(workspace=self.workspace, home=self.home)
+        first = skill_section(manager.refresh())
+
+        path.write_text(
+            "---\nname: live\ndescription: 固定简介\n---\n\n# 第二版\n", encoding="utf-8"
+        )
+        second = skill_section(manager.refresh())
+        self.assertEqual(first, second, "只改正文不该改 system 里的目录")
+        self.assertIn("第二版", manager.load("live").body, "加载时仍然读最新正文")
+
+    def test_worker_section_states_the_whitelist(self):
         self.install_fixture("repo-orientation")
         self.install_fixture("code-review")
         worker = skills.worker_catalog(self.scan(), ["repo-orientation"])
 
-        system = with_worker_skill_context("worker system", worker)
-        self.assertIn("repo-orientation（项目级）", system)
-        self.assertNotIn("code-review", system)
-        self.assertIn(WORKER_SKILL_RULES, system)
+        section = worker_skill_section(worker)
+        self.assertIn("repo-orientation（项目级）", section)
+        self.assertNotIn("code-review", section)
+        self.assertIn(WORKER_SKILL_RULES, section)
 
 
 class ToolTest(TempSkills):

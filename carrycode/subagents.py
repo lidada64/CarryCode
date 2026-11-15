@@ -41,7 +41,8 @@ from typing import Any, Callable
 
 from . import agent_loop, skills
 from .permissions import Permissions
-from .skill_context import with_worker_skill_context
+from .prompt import Environment, worker_prompt
+from .skill_context import worker_skill_section
 from .tools import TOOLS, dispatch, load_skill
 from .tools.base import truncate_output
 
@@ -85,6 +86,8 @@ DEFAULT_WAIT_MS = 30_000
 def worker_system(workspace: str, catalog: skills.Catalog | None = None, rules_text: str = "") -> str:
     """worker 的 system：只读、只干交给它的那一件事、最后交一份带证据的短报告。
 
+    组装走 prompt.worker_prompt：section 顺序和主 agent 一致，但角色、规则、工具
+    说明都是子 agent 自己那套，不会把主 agent 的 bash / spawn_agent 说明套过来。
     catalog 是这一轮的白名单视图：只写名字和简介，正文由 load_skill 按需读。
     rules_text 是主 agent 这一轮的固定规则快照：子 agent 继承规则，但不因此
     获得任何新的执行能力——只读限制和工具白名单照旧。
@@ -92,29 +95,12 @@ def worker_system(workspace: str, catalog: skills.Catalog | None = None, rules_t
     提示词刻意把范围压小：worker 的上下文、步数和单次输出都有上限，任务一宽
     就容易在总结阶段撞 max_tokens，或者到步数上限还没收尾。
     """
-    inheritance = (
-        f"\n以上规则也约束你的做法，但不改变你的只读限制和工具白名单。\n"
-        if rules_text.strip()
-        else ""
-    )
-    prompt = f"""你是 CarryCode 派出的只读子 agent，只做调查，不改代码。
-
-当前环境：
-- 工作区：{workspace}
-
-规则：
-1. 只查用户消息里交给你的那一件事，不要顺手扩大范围。
-2. 任务看起来比预想的大时，先停下并汇报已经查到的、以及还要查什么；不要自己接着扩大范围。
-3. 先用 glob / grep 定位，再用 read_file 的 offset / limit 读相关片段；不要整份读大文件，也不要在报告里复述工具输出。
-4. 只能用 read_file、glob、grep 和 load_skill 拿证据；调不了 bash，也改不了文件、起不了别的子 agent。
-5. 结论要落到证据上：写清文件路径、行号，必要时只引必要的那几行原文。
-6. 最后给一份短报告：结论（最多 4 条）、证据（路径:行号）、还没搞清的地方；整份报告控制在 800 字以内。
-7. 不要说改过任何文件——改代码是主 agent 的事。用中文写。
-"""
-    if rules_text.strip():
-        prompt = f"{prompt}\n{rules_text}{inheritance}"
     view = catalog if catalog is not None else skills.Catalog()
-    return with_worker_skill_context(prompt, view)
+    return worker_prompt(
+        Environment(workspace=str(workspace)),
+        rules_text=rules_text,
+        skills_text=worker_skill_section(view),
+    ).render()
 
 
 @dataclass

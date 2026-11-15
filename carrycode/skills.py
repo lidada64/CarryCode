@@ -3,7 +3,8 @@
 分工（和计划那一块同构，三个组件各管一件事）：
 
     skills.py            扫描、校验、快照、加载：SkillManager / Catalog
-    skill_context.py     把目录摘要拼进 system（with_skill_context）
+    skill_context.py     目录摘要那一段的措辞（skill_section / worker_skill_section）
+    prompt.py            把这段放进 system 的固定位置
     tools/load_skill.py  模型读正文的入口（会话启动时 bind 进来）
 
 两个根目录，只扫直接子目录，项目级优先：

@@ -14,8 +14,8 @@
 - turns 是给人看的只读视图：按文件顺序、按轮次，展示用户问题、assistant 文本、
   工具名与入参、工具结果原文、注入的项目记忆。thinking、内部收尾提示不打印，但留在记录里。
 - conversation 只保留用户说过的文字和 assistant 可见的文字，去掉 tool_use / tool_result、
-  thinking、内部提示和记忆注入块。`--resume` / `/resume` 恢复的是这一份：旧工具调用不回放，
-  避免把一长串过期证据塞回上下文，需要时重新执行。
+  thinking、内部提示、记忆注入块和计划快照。`--resume` / `/resume` 恢复的是这一份：
+  旧工具调用不回放，避免把一长串过期证据塞回上下文，需要时重新执行。
 
 几个不显然的规则：
 
@@ -27,6 +27,9 @@
 - memory_inject 记录在完整投影里按正文重放成一条 user 块（相邻 user 会合并），并进入
   History.memory_blocks；对话视图（conversation）不包含它。压缩快照生效时，只有快照里
   还留着的块继续有效。
+- 计划快照是会话层在请求前补的动态上下文，不是用户说的话：完整投影按原样保留
+  （模型下一次请求还要用），对话视图排除它。恢复后计划从空清单开始，旧快照不该
+  被当成用户要求重新读一遍。
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from .plan_context import is_snapshot
 from .session_store import OUTCOMES, SYNTHETIC_STATES, Record, SessionError
 
 UNKNOWN = "unknown"
@@ -360,9 +364,13 @@ class _Builder:
             self.memory_blocks = [
                 block for block in self.memory_blocks if block["text"] in present
             ]
-            # 对话视图也跟着换：摘要 + 尾段里的真实文字，记忆块不算对话
+            # 对话视图也跟着换：摘要 + 尾段里的真实文字。记忆块和会话层补的计划快照
+            # 都是内部上下文，不算用户说过的话。
+            internal_texts = memory_texts | {
+                text for text in present if is_snapshot(text)
+            }
             self.conversation = _conversation_from(
-                self.messages, skip_texts=memory_texts
+                self.messages, skip_texts=internal_texts
             )
             self._item(turn, DisplayItem(kind="compact", turn=turn, state="effective"))
         else:

@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from carrycode import compact, memory, memory_context, session_history, session_store
+from carrycode import compact, memory, memory_context, plan_context, session_history, session_store
 from carrycode import __main__ as cli
 from carrycode.permissions import Permissions
 from carrycode.plan import PlanManager
@@ -112,7 +112,7 @@ class MemoryLoopTest(unittest.TestCase):
     def make_session(self, log) -> cli.Session:
         permissions = Permissions(mode="auto", workspace=self.workspace)
         plan = PlanManager()
-        update_plan.bind(plan)
+        update_plan.bind(plan, plan_context.render_result)
         skills = SkillManager(workspace=self.workspace, home=self.home / "skills")
         load_skill.bind(skills.load)
         stats = SessionStats(model=CONFIG["model"], workspace=str(self.workspace))

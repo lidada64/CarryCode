@@ -3,7 +3,7 @@
 分工（三个组件各管一件事）：
 
     plan.py               存和校验：PlanManager
-    plan_context.py       把最新清单放进模型请求：with_plan_context
+    plan_context.py       快照的呈现与可见性：update_plan 的结果、会话层补齐
     tools/update_plan.py  模型改清单的入口：整表提交
 
 规则（整表替换）：
@@ -14,10 +14,13 @@
     - 空数组 = 清空计划
 
 计划只活在内存里：新会话从空清单开始，恢复会话也不恢复它。
-它也不进 messages——每次调用模型前从 manager 读一份快照再拼进 system
-（见 plan_context.py），所以历史保持只追加，清单也不会在会话日志里越积越多。
+它不进 system（system 只有稳定规则，见 prompt.py），而是以快照的形式走消息：
+update_plan 成功时结果就是最新的完整清单；压缩、恢复或别的原因让有效历史里
+少了当前快照时，会话层在下一个请求之前补一份（见 plan_context.py）。
+快照只追加，不改写已经发出去的内容。
 
-中断那一轮时历史会回退，计划不回退：状态比历史稍新一点，这是有意的。
+中断那一轮时历史会回退，计划不回退：状态比历史稍新一点，这是有意的；
+下一份请求之前会比一次可见性，缺了就补上。
 """
 
 from __future__ import annotations

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from carrycode import __main__ as cli
+from carrycode import prompt
 from carrycode.subagents import MAX_CONCURRENT
 from carrycode.tools import TOOLS, bind_agents, close_agent, list_agents, spawn_agent, wait_agent
 
@@ -102,7 +102,7 @@ class SchemaTest(unittest.TestCase):
     def test_descriptions_agree_with_the_concurrency_limit(self):
         """改了 MAX_CONCURRENT，给模型看的说明也得跟着改。"""
         self.assertIn(str(MAX_CONCURRENT), spawn_agent.SCHEMA["description"])
-        self.assertIn(str(MAX_CONCURRENT), cli.system_prompt())
+        self.assertIn(str(MAX_CONCURRENT), prompt.work_rules(MAX_CONCURRENT))
 
 
 class UnboundTest(unittest.TestCase):

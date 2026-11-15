@@ -3,11 +3,16 @@
 循环只认外面传进来的几样东西，自己不认识计划、不认识子 agent，也不 print：
 
     request(messages, system, tools) -> 响应    发一次请求（model.py 的 Model.call）
-    system(step) -> str                         每一步的 system（主 agent 在这里拼计划）
+    system(step) -> str                         每一步的 system（主 agent 传整轮一份快照）
     tools                                       这次请求开放的工具说明
     execute(tool_use 块) -> tool_result 块      执行一个工具（审批、白名单都在这一层）
     on_text(text, final)                        模型说了话（final 表示这是收尾的那句）
     on_tools_done()                             一批工具跑完了（只影响排版）
+    before_step(messages)                       每次请求之前的最后一个动作（可选）
+
+before_step 是给会话层补动态上下文用的：主 agent 在这里检查计划快照还在不在。
+调用点在上一批工具结果全部追加进历史之后、下一个请求之前，所以不会插进一组
+tool_use / tool_result 中间；要追加的内容和上一条同角色时，由会话层自己合并。
 
 取消只在这一层检查「下一个请求／下一个工具之前」：已经在路上的同步请求收不回来，
 那由 model.py 和 subagents.py 负责。
@@ -66,12 +71,16 @@ def run_steps(
     max_steps: int,
     on_text: Callable[[str, bool], None] | None = None,
     on_tools_done: Callable[[], None] | None = None,
+    before_step: Callable[[list[dict[str, Any]]], None] | None = None,
     record: Recorder | None = None,
     cancel: threading.Event | None = None,
 ) -> Outcome:
     """在已有历史上跑一轮：模型 → 工具 → 模型 …，直到 stop_reason 不是 tool_use。
 
-    每次请求前都现算一份 system，所以主 agent 的计划永远是最新的那一份。
+    每次请求前都现算一份 system；主 agent 传进来的是整轮同一份快照，所以同一回合
+    里 system 不会因为计划变化而改变。before_step 在同样的位置被调用，用来补齐
+    会话层认为必须出现在上下文里的动态内容（主 agent 只在这里补计划快照）。
+
     assistant 的原始 blocks（含 thinking 与 tool_use）原样入历史，
     DeepSeek 的 Anthropic 兼容端点要求这样回传。
 
@@ -80,6 +89,8 @@ def run_steps(
     """
     for step in range(max_steps):
         _check_cancel(cancel)
+        if before_step is not None:
+            before_step(messages)
         data = request(messages, system(step), tools)
         blocks = [block for block in data.get("content") or [] if isinstance(block, dict)]
         tool_calls = [block for block in blocks if block.get("type") == "tool_use"]

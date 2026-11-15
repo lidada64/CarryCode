@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import shutil
 import unittest
@@ -11,7 +12,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from carrycode import compact, session_history, session_store
+from carrycode import compact, plan_context, session_history, session_store
 from carrycode import __main__ as cli
 from carrycode.model import MAX_TOKENS
 from carrycode.permissions import Permissions
@@ -268,7 +269,7 @@ class CompactionLoopTest(unittest.TestCase):
         self.addCleanup(self.log.close)
         self.permissions = Permissions(mode="auto", workspace=self.workspace)
         self.plan = PlanManager()
-        update_plan.bind(self.plan)
+        update_plan.bind(self.plan, plan_context.render_result)
         self.skills = SkillManager(workspace=NO_SKILLS / "work", home=NO_SKILLS / "home")
         load_skill.bind(self.skills.load)
         self.stats = SessionStats(model=CONFIG["model"], workspace=str(self.workspace))
@@ -340,6 +341,36 @@ class CompactionLoopTest(unittest.TestCase):
         self.assertEqual(history.messages, compressed)
         self.assertEqual(compressed[0]["role"], "user")
         self.assertIn("[上下文压缩]", compressed[0]["content"][0]["text"])
+
+    def test_compaction_keeps_the_current_plan_snapshot(self) -> None:
+        model = SummarizingModel()
+        session = self.make_session(model)
+        todo = session.plan.update([{"title": "读入口", "status": "in_progress"}])[0]
+        messages: list = []
+
+        for _ in range(10):
+            self.run_turn_quietly(session, messages, "任务：" + "x" * 900)
+            if self.compact_records():
+                break
+
+        records = self.compact_records()
+        self.assertTrue(records, "跑这么多轮应该已经压过一次")
+        snapshot = records[-1]["messages"]
+        dumped = json.dumps(snapshot, ensure_ascii=False)
+        self.assertIn(plan_context.SNAPSHOT_HEADER, dumped, "压缩快照要带着当前计划一起落盘")
+        self.assertIn(todo["id"], dumped)
+        self.assertIsNone(
+            plan_context.pending_snapshot(messages, session.plan),
+            "压完之后当前计划已经在上下文里，下一个请求不必再补",
+        )
+
+        history = session_history.rebuild(self.log.read())
+        self.assertEqual(history.messages, messages)
+        self.assertNotIn(
+            plan_context.SNAPSHOT_HEADER,
+            json.dumps(history.conversation, ensure_ascii=False),
+            "计划快照是内部上下文，恢复出来的对话文字里不该有它",
+        )
 
     def test_manual_compaction_writes_its_own_finished_turn(self) -> None:
         model = SummarizingModel()

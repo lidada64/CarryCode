@@ -11,11 +11,14 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from carrycode import agent_loop, rules
+from carrycode import agent_loop, plan_context, rules
 from carrycode import __main__ as cli
+from carrycode.permissions import Permissions
 from carrycode.plan import PlanManager
-from carrycode.skills import Catalog
-from carrycode.subagents import worker_system
+from carrycode.session_report import SessionStats
+from carrycode.skills import Catalog, SkillManager
+from carrycode.subagents import SubAgentManager, worker_system
+from carrycode.tools import bind_agents, load_skill, update_plan
 
 TMP_ROOT = Path(__file__).resolve().parent / ".tmp"
 
@@ -206,22 +209,29 @@ class PromptWiringTest(unittest.TestCase):
             )
         )
 
-    def test_rules_sit_before_the_fixed_rules(self) -> None:
-        prompt = cli.system_prompt(self.make_snapshot())
+    def make_system(self, snapshot: rules.RulesSnapshot | None = None):
+        return cli.make_system(catalog=Catalog(), rules=snapshot)
+
+    def test_rules_sit_after_the_stable_rules_and_environment(self) -> None:
+        prompt = self.make_system(self.make_snapshot()).render()
         self.assertIn(self.RULE_TEXT, prompt)
         self.assertIn("不能覆盖程序固定的安全约束", prompt)
-        self.assertLess(prompt.index(self.RULE_TEXT), prompt.index("规则：\n1."))
+        self.assertLess(prompt.index("规则：\n1."), prompt.index("当前环境："))
+        self.assertLess(prompt.index("当前环境："), prompt.index(self.RULE_TEXT))
         # 固定约束仍然在
         self.assertIn("不要执行破坏性命令", prompt)
 
     def test_empty_snapshot_adds_nothing(self) -> None:
-        self.assertEqual(cli.system_prompt(None), cli.system_prompt(rules.RulesSnapshot()))
+        self.assertEqual(
+            self.make_system(None).render(), self.make_system(rules.RulesSnapshot()).render()
+        )
 
     def test_worker_inherits_rules_but_keeps_read_only_limits(self) -> None:
         prompt = worker_system("C:/work", Catalog(), self.make_snapshot().render())
         self.assertIn(self.RULE_TEXT, prompt)
         self.assertIn("不改变你的只读限制和工具白名单", prompt)
         self.assertIn("只能用 read_file", prompt)
+        self.assertNotIn("spawn_agent", prompt)
 
     def test_wrap_up_and_conclude_requests_carry_the_same_snapshot(self) -> None:
         captured: list[str] = []
@@ -242,20 +252,110 @@ class PromptWiringTest(unittest.TestCase):
 
         session = StubSession()
         session.subagents = StubSubagents()
+        system = self.make_system(self.make_snapshot())
 
         with (
             patch.object(cli, "render_markdown", lambda text, stream=None: None),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            code = cli._wrap_up([], session, 1, agent_loop.Outcome(code=0), [], self.make_snapshot(), None)
-            answer = cli._conclude_turn([], session, self.make_snapshot(), None)
+            code = cli._wrap_up([], session, 1, agent_loop.Outcome(code=0), [], system, None)
+            answer = cli._conclude_turn([], session, system, None)
 
         self.assertEqual(code, 0)
         self.assertEqual(answer, "收尾")
         self.assertTrue(captured)
-        for system in captured:
-            self.assertIn(self.RULE_TEXT, system, "综合和收尾请求也要带着本轮规则")
+        for prompt in captured:
+            self.assertEqual(prompt, system.render())
+            self.assertIn(self.RULE_TEXT, prompt, "综合和收尾请求也要带着本轮规则")
+
+
+class ScriptedModel:
+    """按脚本回放，记下每份请求的 system。"""
+
+    def __init__(self, replies: list[dict]) -> None:
+        self.replies = list(replies)
+        self.systems: list[str] = []
+
+    def call(self, messages, system, tools, cancel=None):
+        self.systems.append(system)
+        return self.replies.pop(0)
+
+
+class SystemRefreshLoopTest(unittest.TestCase):
+    """system 每轮重新组装：规则改了下一轮生效，同一轮里不变。"""
+
+    def setUp(self) -> None:
+        self.base = TMP_ROOT / f"system-{uuid.uuid4().hex}"
+        self.workspace = self.base / "work"
+        self.home = self.base / "home"
+        self.workspace.mkdir(parents=True)
+        self.home.mkdir()
+        self.rule_path = write(self.workspace / "CaAgent.md", "规则第一版。")
+        self.plan = PlanManager()
+        update_plan.bind(self.plan, plan_context.render_result)
+        self.skills = SkillManager(workspace=self.workspace, home=self.home)
+        load_skill.bind(self.skills.load)
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.addCleanup(update_plan.bind, None)
+        self.addCleanup(load_skill.bind, None)
+        self.addCleanup(bind_agents, None)
+
+    def make_session(self, model) -> cli.Session:
+        permissions = Permissions(mode="auto", workspace=self.workspace)
+        stats = SessionStats(model="test-model", workspace=str(self.workspace))
+        subagents = SubAgentManager(
+            model=model, permissions=permissions, workspace=self.workspace, stats=stats
+        )
+        bind_agents(subagents)
+        return cli.Session(
+            config={"api_key": "test", "base_url": "https://example.invalid", "model": "test-model"},
+            model=model,
+            permissions=permissions,
+            plan=self.plan,
+            skills=self.skills,
+            subagents=subagents,
+            stats=stats,
+            rules=rules.RuleManager(
+                workspace=self.workspace, home=self.home, project_root=self.workspace
+            ),
+        )
+
+    def run_turn(self, session: cli.Session, messages: list, task: str) -> None:
+        with (
+            patch.object(cli, "render_markdown", lambda text, stream=None: None),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            cli.run_turn(messages, task, session)
+
+    def test_rules_refresh_next_turn_while_the_turn_keeps_one_system(self) -> None:
+        tool_reply = {
+            "content": [
+                {"type": "tool_use", "id": "tool_1", "name": "glob", "input": {"pattern": "*.md"}}
+            ],
+            "stop_reason": "tool_use",
+        }
+        model = ScriptedModel(
+            [tool_reply, {"content": [{"type": "text", "text": "第一轮"}], "stop_reason": "end_turn"}]
+        )
+        session = self.make_session(model)
+        messages: list = []
+        self.run_turn(session, messages, "第一轮")
+
+        self.assertEqual(len(model.systems), 2)
+        self.assertEqual(model.systems[0], model.systems[1], "同一轮里规则快照不变")
+        self.assertIn("规则第一版。", model.systems[0])
+
+        self.rule_path.write_text("规则第二版。", encoding="utf-8")
+        second = ScriptedModel(
+            [{"content": [{"type": "text", "text": "第二轮"}], "stop_reason": "end_turn"}]
+        )
+        session.model = second
+        self.run_turn(session, messages, "第二轮")
+
+        self.assertIn("规则第二版。", second.systems[0])
+        self.assertNotIn("规则第一版。", second.systems[0])
 
 
 if __name__ == "__main__":

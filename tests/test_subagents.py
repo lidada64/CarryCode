@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from carrycode import __main__ as cli
 from carrycode import model as model_module
-from carrycode import skills, subagents as subagents_module
+from carrycode import plan_context, skills, subagents as subagents_module
 from carrycode.permissions import MSG_NO_TTY, Permissions
 from carrycode.plan import PlanManager
 from carrycode.session_report import SessionStats
@@ -725,7 +725,7 @@ class TurnFixture(unittest.TestCase):
     def setUp(self) -> None:
         self.permissions = Permissions(mode="auto", workspace=Path.cwd())
         self.plan = PlanManager()
-        update_plan.bind(self.plan)
+        update_plan.bind(self.plan, plan_context.render_result)
         self.skills = SkillManager(
             workspace=NO_SKILLS / "work",
             home=NO_SKILLS / "home",
