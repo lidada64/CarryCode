@@ -15,6 +15,9 @@
    切在中间会让会话恢复时的配对检查直接报错。
 2. 压缩结果必须比原来短；不满足就当没压过，返回 None，让调用方什么都不做。
 3. 这里不写任何记录。写 compact 记录是 __main__ 的事，写失败也要能整体放弃。
+
+项目记忆的注入块由调用方按结构化记录算出来，作为 strip_texts 传进来：它们不进摘要，
+也不留在尾段；本轮有效的 inject_text 放在摘要之后、尾段之前。
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import session_history
 
@@ -359,21 +362,70 @@ def validate(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> bool:
     return not (new_orphans - old_orphans)
 
 
-def build_summary_message(cut: int, total: int, text: str) -> dict[str, Any]:
+def build_summary_message(cut: int, total: int, text: str, note: str = "") -> dict[str, Any]:
     """摘要消息本身。
 
     开头写清「前面被压掉了、文件内容不在上下文里」，模型才知道该去重读，
-    而不是照着印象猜。
+    而不是照着印象猜。note 用来交代旧记忆注入块已经被移除。
     """
     header = (
         f"[上下文压缩] 前面 {cut} 条消息（改前共 {total} 条）已整理成下面这份摘要。\n"
         f"那些消息里的文件内容和命令输出已经不在当前上下文里，"
         f"需要时请重新读取或重新执行，不要凭印象推断。"
     )
+    if note:
+        header += "\n" + note
     return {
         "role": "user",
         "content": [{"type": "text", "text": header + "\n\n" + text}],
     }
+
+
+def strip_memory(messages: list[dict[str, Any]], texts: Iterable[str]) -> list[dict[str, Any]]:
+    """去掉指定的纯文本块（旧的项目记忆注入），其余消息原样保留。
+
+    注入块的身份由调用方从记录结构算出来，这里只按完全相同的正文匹配，
+    不做前缀猜测。一块都没去掉时返回原列表的浅副本。
+    """
+    wanted = {text for text in texts if isinstance(text, str) and text}
+    if not wanted:
+        return list(messages)
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            result.append(message)
+            continue
+        kept = [
+            block
+            for block in content
+            if not (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and block.get("text") in wanted
+            )
+        ]
+        if len(kept) == len(content):
+            result.append(message)
+            continue
+        if kept:
+            result.append({"role": message.get("role"), "content": kept})
+    return result
+
+
+def _contains_text(messages: list[dict[str, Any]], texts: Iterable[str]) -> bool:
+    """这份历史里有没有要剔除的注入块（用来在摘要里说明移除了旧注入）。"""
+    wanted = {text for text in texts if isinstance(text, str) and text}
+    if not wanted:
+        return False
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text") in wanted:
+                return True
+    return False
 
 
 SummaryRequest = Callable[[list[dict[str, Any]], str, list[dict[str, Any]]], Any]
@@ -384,23 +436,31 @@ def compress(
     request: SummaryRequest,
     budget: Budget,
     estimator: Estimator,
+    *,
+    strip_texts: Iterable[str] = (),
+    inject_text: str = "",
 ) -> list[dict[str, Any]] | None:
     """压一次。成功返回新的 messages 列表，任何一步不成返回 None。
 
     不写记录、不动传进来的列表：调用方先落盘，再替换内存。
+
+    strip_texts 是旧的项目记忆注入块：它们不参与摘要，也不留在尾段里，
+    免得同一批记忆同时出现在摘要、注入区和尾巴三处。
+    inject_text 是本轮仍然有效的那一块，放在摘要之后、尾段之前。
     """
-    if len(messages) <= MIN_KEEP_MESSAGES:
+    base = strip_memory(messages, strip_texts)
+    if len(base) <= MIN_KEEP_MESSAGES:
         return None
 
-    cut = find_cut(messages, tail_budget(budget.effective), estimator)
+    cut = find_cut(base, tail_budget(budget.effective), estimator)
     if cut <= 0:
         return None
 
-    head, tail = messages[:cut], messages[cut:]
+    head, tail = base[:cut], base[cut:]
 
     # 先算这次值不值得压。头部内容不够重时，压完不可能达到最小缩减比例，
     # 那就别花这一次摘要调用（否则每轮都会白试一次，直到消息攒够为止）。
-    total_tokens = base_estimate(messages)
+    total_tokens = base_estimate(base)
     head_tokens = base_estimate(head)
     allowance = min(SUMMARY_MAX_TOKENS, max(100, head_tokens // 5))
     if head_tokens - allowance < total_tokens * MIN_REDUCTION:
@@ -428,8 +488,15 @@ def compress(
 
     # 用 append_message 拼，保证「相邻同角色合并」这条规则和恢复时完全一致；
     # 直接拼会造出两条连着的 user 消息，恢复重建时被合并，两边就对不上了。
+    note = ""
+    if _contains_text(messages, strip_texts):
+        note = "（旧的项目记忆注入块已从压缩输入里移除；本轮仍然有效的记忆放在摘要后面。）"
     result: list[dict[str, Any]] = []
-    session_history.append_message(result, build_summary_message(cut, len(messages), text))
+    session_history.append_message(result, build_summary_message(cut, len(base), text, note))
+    if inject_text.strip():
+        session_history.append_message(
+            result, {"role": "user", "content": [{"type": "text", "text": inject_text}]}
+        )
     for message in tail:
         session_history.append_message(result, message)
 

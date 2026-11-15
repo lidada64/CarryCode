@@ -14,6 +14,7 @@
     {"v":1,"type":"message","turn":1,"message":{"role":"assistant","content":[...]}}
     {"v":1,"type":"tool_start","turn":1,"tool_use_id":"a"}
     {"v":1,"type":"tool_result","turn":1,"result":{"type":"tool_result",...}}
+    {"v":1,"type":"memory_inject","turn":1,"text":"[项目记忆] …","items":[{"id":"m-…","revision":1,"name":"…"}]}
     {"v":1,"type":"turn_end","turn":1,"outcome":"completed"}
 
 记录类型的语义（消息怎么配对、展示成什么样）在 session_history.py；
@@ -47,7 +48,16 @@ from typing import Any, Iterable
 # 格式版本。改动记录形状时加一，旧版本会被拒绝读取而不是猜着用。
 SCHEMA_VERSION = 1
 
-SESSION_TYPES = ("session", "message", "tool_start", "tool_result", "turn_end", "compact", "recovery")
+SESSION_TYPES = (
+    "session",
+    "message",
+    "tool_start",
+    "tool_result",
+    "turn_end",
+    "compact",
+    "recovery",
+    "memory_inject",
+)
 OUTCOMES = ("completed", "incomplete", "interrupted")
 SYNTHETIC_STATES = ("unknown", "not_started")
 
@@ -196,8 +206,31 @@ def recovery_record(turn: int, states: Iterable[tuple[str, str]]) -> dict[str, A
 
 
 def compact_record(turn: int, messages: list[dict[str, Any]]) -> dict[str, Any]:
-    """预留：把模型可见历史替换成这份完整快照。第一版没有生成它的入口。"""
+    """把模型可见历史替换成这份完整快照。"""
     return {"type": "compact", "turn": turn, "messages": copy.deepcopy(messages)}
+
+
+def memory_inject_record(
+    turn: int, text: str, items: Iterable[dict[str, Any]]
+) -> dict[str, Any]:
+    """一块追加进上下文的项目记忆：正文照抄，来源只记 id、修订号和名字。
+
+    注入块的身份由记录结构决定，不靠用户可伪造的文本前缀。恢复时按这段正文
+    原样重放，不回读新版来替换旧消息。
+    """
+    return {
+        "type": "memory_inject",
+        "turn": turn,
+        "text": str(text),
+        "items": [
+            {
+                "id": str(item.get("id") or ""),
+                "revision": int(item.get("revision") or 0),
+                "name": str(item.get("name") or ""),
+            }
+            for item in items
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +347,18 @@ def _check_new_record(record: dict[str, Any]) -> None:
     elif kind == "compact":
         if not isinstance(record.get("messages"), list):
             raise ValueError("compact 记录缺 messages 列表")
+    elif kind == "memory_inject":
+        if not isinstance(record.get("text"), str) or not record["text"].strip():
+            raise ValueError("memory_inject 记录缺 text")
+        items = record.get("items")
+        if not isinstance(items, list):
+            raise ValueError("memory_inject 记录缺 items 列表")
+        for entry in items:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                raise ValueError("memory_inject 记录里的条目缺 id")
+            revision = entry.get("revision")
+            if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+                raise ValueError("memory_inject 记录里的修订号必须是正整数")
     elif kind == "recovery":
         entries = record.get("synthetic")
         if not isinstance(entries, list):

@@ -11,7 +11,7 @@
 - messages 是恢复后继续对话要发的上下文：从最新的有效压缩快照开始，
   往后逐条重放；没有结果的工具调用补一条**合成占位**（明确写着“未知”或“未执行”）。
 - turns 是给人看的只读视图：按文件顺序、按轮次，展示用户问题、assistant 文本、
-  工具名与入参、工具结果原文。thinking、内部收尾提示不打印，但留在记录里。
+  工具名与入参、工具结果原文、注入的项目记忆。thinking、内部收尾提示不打印，但留在记录里。
 
 几个不显然的规则：
 
@@ -20,6 +20,8 @@
   interrupted 或干脆没有 turn_end 的轮次里写下的快照，恢复时不采用。
 - 合成的占位结果只用于恢复后的模型上下文，展示时标成“结果未知／未执行”，
   不会被当成真实的工具返回。
+- memory_inject 记录按正文原样重放成一条 user 块（相邻 user 会合并），并进入
+  History.memory_blocks；压缩快照生效时，只有快照里还留着的块继续有效。
 """
 
 from __future__ import annotations
@@ -103,6 +105,9 @@ class History:
     synthetic: list[SyntheticCall]
     warnings: list[str]
     unfinished_turn: int | None
+    # 仍然有效的注入块（正文 + 来源版本）。恢复时装载进 MemoryContext，
+    # 让「哪些记忆版本已经在这个上下文里」跟着历史一起回来。
+    memory_blocks: list[dict[str, Any]] = field(default_factory=list)
 
 
 def rebuild(records: Iterable[Record], *, tail_warning: str = "") -> History:
@@ -184,6 +189,7 @@ class _Builder:
         self.warnings: list[str] = []
         self.last_turn = 0
         self.ignored_compacts: list[int] = []
+        self.memory_blocks: list[dict[str, Any]] = []
 
     # -- 一条记录进来 -------------------------------------------------
 
@@ -210,6 +216,8 @@ class _Builder:
             self._compact(turn, line, data)
         elif kind == "recovery":
             self._recovery(line, data)
+        elif kind == "memory_inject":
+            self._memory_inject(turn, line, data)
         else:
             raise HistoryError(f"第 {line} 行：不认识的记录类型 {kind!r}")
 
@@ -335,10 +343,48 @@ class _Builder:
             self.messages = copy.deepcopy(snapshot)
             self.seen = _tool_ids(self.messages)
             self.resolved = set()
+            # 快照里保留下来的记忆块才算还有效；被压掉的旧注入不再重放
+            present = _texts(self.messages)
+            self.memory_blocks = [
+                block for block in self.memory_blocks if block["text"] in present
+            ]
             self._item(turn, DisplayItem(kind="compact", turn=turn, state="effective"))
         else:
             self.ignored_compacts.append(line)
             self._item(turn, DisplayItem(kind="compact", turn=turn, state="ignored"))
+
+    def _memory_inject(self, turn: int, line: int, data: dict[str, Any]) -> None:
+        """一块追加进上下文的项目记忆：原样重放，不按文本前缀猜身份。"""
+        text = data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HistoryError(f"第 {line} 行：memory_inject 缺正文")
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise HistoryError(f"第 {line} 行：memory_inject 缺 items 列表")
+        cleaned: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id"):
+                raise HistoryError(f"第 {line} 行：memory_inject 的条目缺 id")
+            revision = item.get("revision")
+            if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+                raise HistoryError(f"第 {line} 行：memory_inject 的修订号不合法")
+            cleaned.append(
+                {
+                    "id": str(item["id"]),
+                    "revision": revision,
+                    "name": str(item.get("name") or ""),
+                }
+            )
+        self._flush(force=True, line=line)
+        append_message(
+            self.messages, {"role": "user", "content": [{"type": "text", "text": text}]}
+        )
+        self.memory_blocks.append({"text": text, "items": cleaned, "turn": turn})
+        names = "、".join(item["name"] or item["id"] for item in cleaned)
+        self._item(
+            turn,
+            DisplayItem(kind="memory", turn=turn, text=f"{len(cleaned)} 条：{names}"),
+        )
 
     def _recovery(self, line: int, data: dict[str, Any]) -> None:
         entries = data.get("synthetic")
@@ -406,6 +452,7 @@ class _Builder:
             synthetic=self.synthetic,
             warnings=warnings,
             unfinished_turn=unfinished,
+            memory_blocks=self.memory_blocks,
         )
 
     # -- 小工具 -------------------------------------------------------
@@ -522,3 +569,20 @@ def _tool_ids(messages: list[dict[str, Any]]) -> set[str]:
                 if isinstance(identifier, str):
                     identifiers.add(identifier)
     return identifiers
+
+
+def _texts(messages: list[dict[str, Any]]) -> set[str]:
+    """一份 messages 里的纯文本块。压缩快照换过历史后用它筛掉失效的注入块。"""
+    texts: set[str] = set()
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                texts.add(block["text"])
+    return texts

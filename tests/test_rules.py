@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import shutil
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
-from carrycode import rules
+from carrycode import agent_loop, rules
 from carrycode import __main__ as cli
+from carrycode.plan import PlanManager
 from carrycode.skills import Catalog
 from carrycode.subagents import worker_system
 
@@ -218,6 +222,40 @@ class PromptWiringTest(unittest.TestCase):
         self.assertIn(self.RULE_TEXT, prompt)
         self.assertIn("不改变你的只读限制和工具白名单", prompt)
         self.assertIn("只能用 read_file", prompt)
+
+    def test_wrap_up_and_conclude_requests_carry_the_same_snapshot(self) -> None:
+        captured: list[str] = []
+
+        class StubSession:
+            plan = PlanManager()
+
+            def request(self, messages, system, tools, **kwargs):
+                captured.append(system)
+                return {"content": [{"type": "text", "text": "收尾"}], "stop_reason": "end_turn"}
+
+        class StubSubagents:
+            def has_pending(self, turn: int) -> bool:
+                return True
+
+            def await_turn(self, turn: int) -> list[dict]:
+                return [{"agent_id": "agent_1", "task": "查一下", "status": "completed", "result": "报告"}]
+
+        session = StubSession()
+        session.subagents = StubSubagents()
+
+        with (
+            patch.object(cli, "render_markdown", lambda text, stream=None: None),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = cli._wrap_up([], session, 1, agent_loop.Outcome(code=0), [], self.make_snapshot(), None)
+            answer = cli._conclude_turn([], session, self.make_snapshot(), None)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(answer, "收尾")
+        self.assertTrue(captured)
+        for system in captured:
+            self.assertIn(self.RULE_TEXT, system, "综合和收尾请求也要带着本轮规则")
 
 
 if __name__ == "__main__":

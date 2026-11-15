@@ -66,6 +66,7 @@ from typing import Any, TextIO
 from . import __version__, agent_loop, compact, session_history, session_store
 from .hooks import SESSION_END, SESSION_START, Hooks
 from .memory import MemoryManager
+from .memory_context import MAX_BLOCK_CHARS, Block, MemoryContext
 from .model import MAX_TOKENS, Model, load_config
 from .permissions import Permissions
 from .plan import PlanManager, format_plan
@@ -171,6 +172,8 @@ class Session:
     rules: RuleManager | None = None
     # 项目记忆：条目在用户目录，按项目隔离。request 由入口在装配完成后注入。
     memory: MemoryManager | None = None
+    # 注入集合：哪些记忆块还在当前上下文里、哪些版本已经发过。
+    memory_context: MemoryContext = field(default_factory=MemoryContext)
     store: SessionStore | None = None
     record: SessionLog | None = None
     # 上下文预算：窗口 - 输出预留。第一次用到时才算，测试里可以直接换成小窗口。
@@ -233,6 +236,12 @@ class SessionRecorder:
 
     def tool_result(self, result: dict[str, Any]) -> None:
         self.log.append(session_store.tool_result_record(self.turn, result))
+
+    def memory(self, block: Block) -> None:
+        """一块追加进上下文的项目记忆：正文和来源版本一起写，恢复时原样重放。"""
+        self.log.append(
+            session_store.memory_inject_record(self.turn, block.text, block.items)
+        )
 
     def compact(self, messages: list[dict[str, Any]]) -> None:
         """把压缩后的完整历史写进会话文件。
@@ -354,6 +363,8 @@ def _open_history(session: Session, session_id: str) -> History | None:
     session.record = log
     if old is not None:
         old.close()
+    # 注入集合跟着历史一起回来：恢复不重新筛选，下一轮才加载当前记忆
+    session.memory_context.load(history.memory_blocks)
     return history
 
 
@@ -451,6 +462,9 @@ def _print_history_item(item: session_history.DisplayItem) -> None:
         else:
             _line("── 压缩快照（未提交：恢复时没有采用）──")
         _line()
+    elif item.kind == "memory":
+        _line(f"（注入项目记忆：{item.text}）")
+        _line()
 
 
 def _short_time(value: str) -> str:
@@ -541,7 +555,15 @@ def _compress(
     """
     before = _context_size(session, messages)
     anchor = session.context_anchor
-    new = compact.compress(messages, _summary_request(session), _budget(session), session.estimator)
+    new = compact.compress(
+        messages,
+        _summary_request(session),
+        _budget(session),
+        session.estimator,
+        # 旧注入不进摘要、也不留在尾段；本轮有效的块放在摘要后面
+        strip_texts=session.memory_context.active_texts(messages),
+        inject_text=session.memory_context.reinject_text(messages),
+    )
     if new is None:
         session.context_anchor = anchor
         return None, before
@@ -571,6 +593,8 @@ def maybe_compact(
     recorder.compact(new)  # 写失败抛 SessionError，交给 run_turn 的中断路径
     messages[:] = new
     session.context_anchor = None
+    # 新前缀里还看得见的注入块才算有效；被压掉的旧块不再算「已经注入」
+    session.memory_context.rebase(messages)
     _line(f"（上下文压缩：{before:,} → {_context_size(session, messages):,} token）")
     return True
 
@@ -600,6 +624,7 @@ def _compact_now(session: Session, messages: list[dict[str, Any]]) -> bool:
 
     messages[:] = new
     session.context_anchor = None
+    session.memory_context.rebase(messages)
     _line(
         f"（上下文压缩：{before:,} → {_context_size(session, messages):,} token，"
         "快照已写入会话文件）"
@@ -665,6 +690,8 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
     log = session.record
     recorder = SessionRecorder(log, log.begin_turn()) if log is not None else None
     user_message = session_history.text_message("user", task)
+    # 筛选用的“近期真实对话”是这一轮之前的历史，不含马上要追加的提问。
+    recent = list(messages)
 
     mark = len(messages)
     try:
@@ -672,6 +699,8 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
         if recorder is not None:
             recorder.message(user_message)
         session_history.append_message(messages, user_message)
+        # 提问之后、主请求之前：选这一轮相关的记忆，追加成一块（不改写历史）。
+        _inject_memory(session, messages, task, recent, turn, recorder)
         outcome, held = _main_steps(messages, session, turn, catalog, rules, recorder)
         # 压缩放在收尾之前：收尾可能还要再发一次请求，先压完那次请求会轻松些
         maybe_compact(messages, session, recorder)
@@ -687,6 +716,59 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
         _abort_turn(messages, session, mark)
         session.subagents.request_close_turn(turn)
         raise
+
+
+def _inject_memory(
+    session: Session,
+    messages: list[dict[str, Any]],
+    task: str,
+    recent: list[dict[str, Any]],
+    turn: int,
+    recorder: SessionRecorder | None,
+) -> None:
+    """轮首筛选并追加记忆块。只追加新块，不改写已经发出去的历史。
+
+    选不出来、没有新版本、预算不够都安静跳过；写记录失败要高抬贵手——
+    那是会话文件的问题，走 run_turn 的中断路径。
+    """
+    if session.memory is None:
+        return
+    try:
+        selected = session.memory.select(task, recent)
+    except Exception as error:  # 筛选是辅助能力，失败就这一轮不注入
+        _line(f"⚠ 记忆：筛选出错（{type(error).__name__}: {error}）", sys.stderr)
+        return
+    if not selected:
+        return
+
+    room = _injection_room(session, messages)
+    if room <= 0:
+        _line("（上下文接近上限，本轮不注入记忆）", sys.stderr)
+        return
+    block = session.memory_context.inject(messages, selected, turn=turn, room_chars=room)
+    if block is None:
+        return
+    if recorder is not None:
+        recorder.memory(block)
+    session_history.append_message(
+        messages, {"role": "user", "content": [{"type": "text", "text": block.text}]}
+    )
+
+
+def _injection_room(session: Session, messages: list[dict[str, Any]]) -> int:
+    """这一轮还能往上下文里塞多少字符的记忆。
+
+    留到触发线为止：再往里塞就该压缩了。按字符给因为注入的是文字；
+    预算不够时宁可整条不注入，也不把条目截半。
+    """
+    budget = _budget(session)
+    if budget.effective <= 0:
+        return MAX_BLOCK_CHARS
+    used = _context_size(session, messages)
+    room_tokens = int(budget.effective * compact.TRIGGER_RATIO - used)
+    if room_tokens <= 0:
+        return 0
+    return min(MAX_BLOCK_CHARS, int(room_tokens * compact.CHARS_PER_TOKEN))
 
 
 def _memory_after_turn(session: Session, log: SessionLog | None, turn: int) -> None:
@@ -722,8 +804,9 @@ def _abort_turn(
     except SessionError:
         return
     messages[:] = history.messages
-    # 历史刚被整份换过，旧锚点不再对应任何现存内容
+    # 历史刚被整份换过，旧锚点不再对应任何现存内容；注入集合跟着恢复出来的历史走
     session.context_anchor = None
+    session.memory_context.load(history.memory_blocks)
     if history.unfinished_turn is None:
         return
     try:
@@ -1003,6 +1086,7 @@ def repl(
             session.subagents.reset()
             messages.clear()
             session.plan.reset()
+            session.memory_context.reset()  # 注入集合清空；项目记忆本身不动
             if started and session.record is not None:
                 _line(
                     f"（已开新会话 {session.record.id}：历史和计划都已清空，"
