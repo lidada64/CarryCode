@@ -396,9 +396,12 @@ class SubAgentManager:
         tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """worker 的一次请求。取消事件跟着进 model.py，等锁的时候也能停。"""
-        if self._stats is not None:
-            self._stats.record_request("subagent")
-        data = self._model.call(messages, system, tools, record.cancel)
+        started = time.monotonic()
+        try:
+            data = self._model.call(messages, system, tools, record.cancel)
+        finally:
+            if self._stats is not None:
+                self._stats.record_request("subagent", time.monotonic() - started)
         if self._stats is not None:
             self._stats.record_usage(data.get("usage"))
         return data

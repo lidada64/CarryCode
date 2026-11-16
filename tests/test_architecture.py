@@ -31,6 +31,7 @@ EXPECTED_ORDER = [
     "wait_agent",
     "close_agent",
     "load_skill",
+    "memory",
 ]
 
 # 安全账本：每个工具说自己多危险、哪些入参受工作区约束。
@@ -52,6 +53,9 @@ EXPECTED_LEDGER = {
     "close_agent": ("read", ()),
     # name 是查表的键，不是路径：Skill 根目录由 skills.py 自己验，不进审批的路径表
     "load_skill": ("read", ()),
+    # 记忆存在用户目录的本项目存储里，写的是程序自己的记录，不是工作区文件：
+    # 和会话日志一样不该弹审批，字段校验和来源核对都在 memory.py 里做
+    "memory": ("read", ()),
 }
 
 # 这四个文件是册子、公共件和命令知识，不是具体工具，不要求写 RISK

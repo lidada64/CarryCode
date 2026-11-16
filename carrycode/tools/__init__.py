@@ -14,6 +14,7 @@ from . import (
     grep,
     list_agents,
     load_skill,
+    memory,
     read_file,
     spawn_agent,
     update_plan,
@@ -39,6 +40,7 @@ _MODULES = (
     wait_agent,
     close_agent,
     load_skill,
+    memory,
 )
 
 for _module in _MODULES:
@@ -55,4 +57,12 @@ for _module in _MODULES:
 
 TOOL_SCHEMAS = build_schemas()
 
-__all__ = ["TOOL_SCHEMAS", "TOOLS", "bind_agents", "dispatch", "load_skill", "update_plan"]
+__all__ = [
+    "TOOL_SCHEMAS",
+    "TOOLS",
+    "bind_agents",
+    "dispatch",
+    "load_skill",
+    "memory",
+    "update_plan",
+]

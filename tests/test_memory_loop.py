@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import shutil
+import sys
 import unittest
 import uuid
 from pathlib import Path
@@ -20,6 +21,7 @@ from carrycode.session_report import SessionStats
 from carrycode.skills import SkillManager
 from carrycode.subagents import SubAgentManager
 from carrycode.tools import bind_agents, load_skill, update_plan
+from carrycode.tools import memory as memory_tool
 
 TMP_ROOT = Path(__file__).resolve().parent / ".tmp"
 CONFIG = {"api_key": "sk-test", "base_url": "https://demo.invalid", "model": "deepseek-flash"}
@@ -32,6 +34,7 @@ ADD_TAB = json.dumps(
     [
         {
             "action": "add",
+            "source_turn": 1,
             "name": "缩进用 tab",
             "type": "user",
             "description": "用户要求 Python 缩进用 tab",
@@ -41,12 +44,13 @@ ADD_TAB = json.dumps(
 )
 
 
-def update_tab(entry_id: str) -> str:
+def update_tab(entry_id: str, source_turn: int = 4) -> str:
     return json.dumps(
         [
             {
                 "action": "update",
                 "id": entry_id,
+                "source_turn": source_turn,
                 "name": "缩进用 tab",
                 "type": "user",
                 "description": "用户要求 Python 缩进用 tab（补充行宽）",
@@ -65,6 +69,8 @@ class FakeModel:
         self.consolidate = "[]"
         self.summary = SUMMARY
         self.main = REPLY
+        # 非空时下一次主对话先回一个 tool_use，用来走 memory 工具那条路
+        self.main_tool: dict | None = None
         self.calls: list[dict] = []
 
     def call(self, messages, system, tools, cancel=None):
@@ -79,18 +85,27 @@ class FakeModel:
         else:
             kind, text = "main", self.main
         self.calls.append({"kind": kind, "system": system, "messages": json.loads(json.dumps(messages))})
-        # 用量按消息估算，让锚点跟着历史一起长，压缩阈值才有机会触发
-        return {
-            "content": [{"type": "text", "text": text}],
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": max(1, compact.base_estimate(messages)), "output_tokens": 10},
-        }
+        usage = {"input_tokens": max(1, compact.base_estimate(messages)), "output_tokens": 10}
+        if kind == "main" and self.main_tool is not None:
+            tool = self.main_tool
+            self.main_tool = None
+            block = {"type": "tool_use", "id": "tool-1", "name": tool["name"], "input": tool["input"]}
+            return {"content": [block], "stop_reason": "tool_use", "usage": usage}
+        return {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": usage}
 
     def of(self, kind: str) -> list[dict]:
         return [call for call in self.calls if call["kind"] == kind]
 
 
-class MemoryLoopTest(unittest.TestCase):
+class LoopCase(unittest.TestCase):
+    """装配和断言；不自己收用例，免得基类的用例被子类重复跑一遍。
+
+    low_trigger 为真时把批量提取门槛压到 0，让每轮都提取：这些用例关心的是
+    提取之后怎么注入；门槛本身在 tests/test_memory.py 的 TriggerTest 里单独验。
+    """
+
+    low_trigger = True
+
     def setUp(self) -> None:
         self.base = TMP_ROOT / f"memory-loop-{uuid.uuid4().hex}"
         self.workspace = self.base / "workspace"
@@ -101,11 +116,16 @@ class MemoryLoopTest(unittest.TestCase):
         self.store = session_store.SessionStore(self.workspace, root=self.base / "sessions")
         self.events: list[str] = []
         self.model = FakeModel()
+        if self.low_trigger:
+            patcher = patch.object(memory, "EXTRACT_TRIGGER_TOKENS", 0)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
         update_plan.bind(None)
         bind_agents(None)
         load_skill.bind(None)
+        memory_tool.bind(None)
 
     # -- 装配 -------------------------------------------------------
 
@@ -145,8 +165,8 @@ class MemoryLoopTest(unittest.TestCase):
             budget=compact.Budget(window=9_000, max_output=1_000, effective=8_000, source="测试"),
         )
         manager.bind_request(
-            lambda messages, system, tools: session.request(
-                messages, system, tools, track_context=False, purpose="memory"
+            lambda messages, system, tools, purpose="memory": session.request(
+                messages, system, tools, track_context=False, purpose=purpose
             )
         )
         return session
@@ -192,6 +212,8 @@ class MemoryLoopTest(unittest.TestCase):
 
     # -- 用例 -------------------------------------------------------
 
+
+class MemoryLoopTest(LoopCase):
     def test_extract_then_inject_then_dedupe_then_update(self) -> None:
         log = self.store.create(model=CONFIG["model"])
         self.addCleanup(log.close)
@@ -290,9 +312,7 @@ class MemoryLoopTest(unittest.TestCase):
         state = session.memory.state
         state.sessions.clear()
         session.memory.store.save_state(state)
-        report = session.memory.extract(
-            records=log.read(), session_id=log.id, source_turn=session.stats.turns
-        )
+        report = session.memory.extract(records=log.read(), session_id=log.id)
 
         extract_prompts = [call["messages"][0]["content"][0]["text"] for call in self.model.of("extract")]
         self.assertTrue(
@@ -438,6 +458,84 @@ class MemoryLoopTest(unittest.TestCase):
         self.assertIn("缩进用 tab", fresh_block)
         self.assertEqual(len(self.memory_injects(new_log)), 1)
         self.assertEqual(len(fresh.memory.entries), 1)
+
+
+class MemoryToolLoopTest(LoopCase):
+    """真实门槛下的「明确要求记忆」：工具当场写，普通轮次继续攒着。"""
+
+    low_trigger = False
+
+    def test_memory_tool_writes_inside_the_turn(self) -> None:
+        log = self.store.create(model=CONFIG["model"])
+        self.addCleanup(log.close)
+        session = self.make_session(log)
+        memory_tool.bind(cli._memory_tool_handler(session))
+        messages: list = []
+
+        self.model.main_tool = {
+            "name": "memory",
+            "input": {
+                "action": "save",
+                "name": "缩进用 tab",
+                "type": "user",
+                "description": "用户要求 Python 缩进用 tab",
+                "body": "写 Python 用 tab 缩进，不要用空格。",
+            },
+        }
+        self.run_turn(session, messages, "记住：以后写 Python 用 tab 缩进，不要用空格。")
+
+        entries = session.memory.entries
+        self.assertEqual([entry.name for entry in entries], ["缩进用 tab"])
+        self.assertEqual(entries[0].source_session, log.id)
+        self.assertEqual(entries[0].source_turn, 1)
+        self.assertEqual(
+            session.memory.state.processed_through(log.id), 0, "当场写入不推进批量提取进度"
+        )
+        results = [
+            block
+            for message in messages
+            for block in message.get("content") or []
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        ]
+        self.assertTrue(any("已记住" in str(block.get("content")) for block in results))
+        # 这一轮只有一条短对话：不到门槛，轮后不发提取请求
+        self.assertEqual(self.model.of("extract"), [])
+
+        # 下一轮：筛选命中，记忆追加进上下文
+        self.model.select = "[0]"
+        self.run_turn(session, messages, "缩进用哪种？")
+        block = self.memory_block_text(messages)
+        self.assertIn("缩进用 tab", block)
+        self.assertEqual(self.memory_injects(log)[0]["turn"], 2)
+
+
+class WaitingStatusTest(unittest.TestCase):
+    """等待状态：交互终端覆盖一行；非交互只打普通文字，不出控制字符。"""
+
+    def test_interactive_status_overwrites_one_line_and_clears(self) -> None:
+        class FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        out = FakeTTY()
+        with patch.object(sys, "stdout", out):
+            with cli._waiting("记忆筛选"):
+                pass
+
+        text = out.getvalue()
+        self.assertIn("\r… 记忆筛选中 …", text)
+        self.assertNotIn("\n", text)
+        self.assertGreaterEqual(text.count("\r"), 2, "开始覆盖一行，结束再擦掉")
+
+    def test_non_interactive_status_is_plain_text_on_stderr(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            with cli._waiting("记忆提取"):
+                pass
+
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("（记忆提取中…）", err.getvalue())
+        self.assertNotIn("\r", err.getvalue())
 
 
 if __name__ == "__main__":

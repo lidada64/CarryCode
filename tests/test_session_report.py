@@ -78,9 +78,14 @@ class SessionStatsTest(unittest.TestCase):
     def test_requests_are_counted_for_main_and_workers(self):
         stats = SessionStats()
         stats.record_request()
-        stats.record_request()
+        stats.record_request("subagent", 2.5)
+        stats.record_request("memory_extract", 1.25)
 
-        self.assertEqual(stats.requests, 2)
+        self.assertEqual(stats.requests, 3)
+        self.assertEqual(stats.requests_by_purpose["main"], 1)
+        self.assertEqual(stats.requests_by_purpose["memory_extract"], 1)
+        self.assertEqual(stats.request_seconds["subagent"], 2.5)
+        self.assertEqual(stats.request_seconds["memory_extract"], 1.25)
 
 
 class MarkdownTest(unittest.TestCase):
@@ -104,6 +109,20 @@ class MarkdownTest(unittest.TestCase):
         self.assertIn("| 1,234 | 56 | 1,290 |", text)
         self.assertIn("| bash | 2 |", text)
         self.assertIn("共 3 次，其中失败 1 次。", text)
+
+    def test_memory_requests_are_split_with_their_wait_times(self):
+        stats = self._stats()
+        stats.record_request("memory_select", 0.4)
+        stats.record_request("memory_select", 0.35)
+        stats.record_request("memory_extract", 4.2)
+        stats.record_request("compact", 2.0)
+
+        text = build_markdown(stats)
+
+        self.assertIn("| 其中：记忆筛选 | 2 次 · 0.8 秒 |", text)
+        self.assertIn("| 其中：记忆提取 | 1 次 · 4.2 秒 |", text)
+        self.assertNotIn("记忆整理", text, "没发生过的分项不要占一行")
+        self.assertNotIn("其中：压缩", text)
 
     def test_empty_session_still_reads_like_a_report(self):
         text = build_markdown(SessionStats())

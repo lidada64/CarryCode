@@ -80,6 +80,26 @@ class RenderTest(unittest.TestCase):
         )
         self.assertIn("替代此前的修订 1", text)
 
+    def test_rewritten_entry_names_both_sources(self) -> None:
+        rewritten = memory.Entry(
+            id=MEMORY_ID,
+            name="缩进用 tab",
+            description="用户要求 tab 缩进",
+            type="user",
+            body="写代码用 tab，行宽 100。",
+            created="2026-11-15T09:00:00+08:00",
+            updated="2026-11-15T11:00:00+08:00",
+            revision=2,
+            source_session=SESSION_ID,
+            source_turn=2,
+            updated_session="20261115-120000-aaaaaaaa",
+            updated_turn=5,
+        )
+        text, _ = memory_context.render([rewritten])
+
+        self.assertIn(f"首次记录：会话 {SESSION_ID} 第 2 轮", text)
+        self.assertIn("本次修订来自会话 20261115-120000-aaaaaaaa 第 5 轮", text)
+
     def test_budget_drops_whole_entries_never_halves_one(self) -> None:
         first = entry(body="一" * 400)
         second = entry(name="第二条", memory_id="m-20261115-11111111", body="二" * 400)

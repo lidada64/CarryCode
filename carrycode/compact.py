@@ -155,6 +155,14 @@ def base_estimate(messages: list[dict[str, Any]]) -> int:
     return int(sum(message_chars(message) for message in messages) / CHARS_PER_TOKEN)
 
 
+def text_tokens(text: str) -> int:
+    """一段文字的粗估 token：和上下文估算同一口径，不乘校准系数。
+
+    用来判断「还没提取的轮次攒到多大了」，不是计费量。
+    """
+    return int(len(text or "") / CHARS_PER_TOKEN)
+
+
 class Estimator:
     """自校准的估算器。
 

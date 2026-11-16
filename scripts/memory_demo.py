@@ -6,12 +6,15 @@
 依次给你看七样东西：
 
     1. 规则发现：全局、项目根、子目录三份 CaAgent.md 的覆盖顺序
-    2. 第一轮：用户表达偏好 → 轮后提取 → 记忆文件和目录长什么样
+    2. 第一轮：用户明确要求记住 → 模型调 memory 工具当场写入 → 记忆文件和目录长什么样
     3. 第二轮：相关问题 → 模型筛选 → 注入块追加在用户提问后面（日志里也有记录）
     4. 继续跑，直到触发压缩：摘要后面仍然有记忆，恢复重建逐字一致
-    5. 重启恢复：旧的注入块原样重放，同一修订不会重复追加
+    5. 重启恢复：只带回对话文字，记忆下一轮重新筛选
     6. 同一项目里的新会话：记忆从磁盘重新加载并再次注入
     7. 目录结构、MEMORY.md 和 state.json
+
+顺便能看到批量提取的门槛：第一轮明确写入不会推进提取进度，短对话要攒到 5 轮
+（或者内容到 1,200 估算 token）才会发一次提取请求。
 
 所有文件都在 CarryCode/.demo-memory/ 下，每次运行先清空这个目录。
 跑完可以直接打开里面的 JSONL 和记忆文件对照着看。
@@ -45,7 +48,8 @@ from carrycode.rules import RuleManager  # noqa: E402
 from carrycode.session_report import SessionStats  # noqa: E402
 from carrycode.skills import SkillManager  # noqa: E402
 from carrycode.subagents import SubAgentManager  # noqa: E402
-from carrycode.tools import bind_agents, load_skill, update_plan  # noqa: E402
+from carrycode.tools import bind_agents, load_skill, update_plan
+from carrycode.tools import memory as memory_tool  # noqa: E402
 
 DEMO_ROOT = REPO_ROOT / ".demo-memory"
 PROJECT = DEMO_ROOT / "project"
@@ -69,19 +73,6 @@ SUMMARY = """1. 原始目标：把工作区里的文件逐个看一遍，说清�
 6. 当前状态：重复逻辑已定位，尚未开始合并。
 7. 被压缩的范围：前面若干轮对话与工具读取。文件内容不在上下文里，需要时重新读取。"""
 
-ADD_TAB = json.dumps(
-    [
-        {
-            "action": "add",
-            "name": "缩进用 tab",
-            "type": "user",
-            "description": "用户要求 Python 缩进用 tab",
-            "body": "写 Python 用 tab 缩进，不要用空格。和现有代码保持一致。",
-        }
-    ],
-    ensure_ascii=False,
-)
-
 CHECKS: list[tuple[bool, str]] = []
 
 
@@ -103,16 +94,20 @@ def check(ok: bool, message: str) -> None:
 
 
 class FakeModel:
-    """按 system 分派：主对话、筛选、提取、摘要各回各的，够把链路走通。"""
+    """按 system 分派：主对话、筛选、提取、摘要各回各的，够把链路走通。
+
+    main_tool 非空时，下一次主对话先回一个 tool_use，用来演示模型调 memory 工具。
+    """
 
     def __init__(self) -> None:
         self.select = "[0]"
         self.extract = "[]"
         self.summary = SUMMARY
         self.main = REPLY
+        self.main_tool: dict | None = None
         self.calls: Counter[str] = Counter()
 
-    def call(self, messages, system, tools, cancel=None):
+    def call(self, messages, system, tools, cancel=None, purpose=None):
         if system == memory.SELECT_SYSTEM:
             kind, text = "select", self.select
         elif system == memory.EXTRACT_SYSTEM:
@@ -124,6 +119,15 @@ class FakeModel:
         else:
             kind, text = "main", self.main
         self.calls[kind] += 1
+        if kind == "main" and self.main_tool is not None:
+            tool = self.main_tool
+            self.main_tool = None
+            return {
+                "content": [
+                    {"type": "tool_use", "id": "demo-tool-1", "name": tool["name"], "input": tool["input"]}
+                ],
+                "stop_reason": "tool_use",
+            }
         return {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
 
 
@@ -141,7 +145,9 @@ def make_session(model: FakeModel, log: session_store.SessionLog) -> cli.Session
     rules = RuleManager(
         workspace=WORKSPACE, home=HOME, project_root=PROJECT, emit=line
     )
-    manager = memory.MemoryManager(project_root=PROJECT, root=MEMORY_ROOT, emit=line)
+    manager = memory.MemoryManager(
+        project_root=PROJECT, root=MEMORY_ROOT, emit=line, status=cli._waiting
+    )
     store = session_store.SessionStore(WORKSPACE, root=SESSIONS)
     session = cli.Session(
         config={"api_key": "demo", "base_url": "https://demo.invalid", "model": "deepseek-flash"},
@@ -159,10 +165,12 @@ def make_session(model: FakeModel, log: session_store.SessionLog) -> cli.Session
         budget=compact.resolve_budget("deepseek-flash", "", 1_000),
     )
     manager.bind_request(
-        lambda messages, system, tools: session.request(
-            messages, system, tools, track_context=False, purpose="memory"
+        lambda messages, system, tools, purpose="memory": session.request(
+            messages, system, tools, track_context=False, purpose=purpose
         )
     )
+    # 主模型明确要求记住时走 memory 工具；逻辑仍在 MemoryManager 里
+    memory_tool.bind(cli._memory_tool_handler(session))
     return session
 
 
@@ -246,12 +254,22 @@ def main() -> int:
         "稳定规则在前，项目规则按「全局 → 项目根 → 子目录」排在环境后面",
     )
 
-    rule("二、第一轮：用户表达偏好，轮后提取出记忆")
-    model.extract = ADD_TAB
+    rule("二、第一轮：用户明确要求记住 → memory 工具当场写入")
+    model.main_tool = {
+        "name": "memory",
+        "input": {
+            "action": "save",
+            "name": "缩进用 tab",
+            "type": "user",
+            "description": "用户要求 Python 缩进用 tab",
+            "body": "写 Python 用 tab 缩进，不要用空格。和现有代码保持一致。",
+        },
+    }
     line("> 记住：以后写 Python 用 tab 缩进，不要用空格。")
     run_turn(session, messages, "记住：以后写 Python 用 tab 缩进，不要用空格。")
     entries = session.memory.entries
-    check(len(entries) == 1, "轮后提取生成 1 条记忆")
+    check(len(entries) == 1, "memory 工具在轮次结束之前就写入了 1 条记忆")
+    check(model.calls["extract"] == 0, "还没到批量提取门槛：这一轮没有发提取请求")
     if entries:
         entry = entries[0]
         line()
@@ -266,8 +284,12 @@ def main() -> int:
         for text_line in catalog_text.splitlines():
             line(f"  {text_line}")
         check(
-            session.memory.state.processed_through(log.id) == 1,
-            "state.json 里的提取进度推进到第 1 轮",
+            entry.source_session == log.id and entry.source_turn == 1,
+            "来源是当前轮已经落盘的用户消息，不是编出来的",
+        )
+        check(
+            session.memory.state.processed_through(log.id) == 0,
+            "明确写入不推进批量提取进度：那一轮还要按普通对话处理",
         )
         check(memory_text(messages) == "", "这一轮的请求已经发完，记忆不会倒着改写历史")
 
@@ -307,6 +329,7 @@ def main() -> int:
             line(f"  第 {index} 轮触发压缩：{before:,} → {after:,} 字符估算")
             break
     check(bool(compacts), "跑了十几轮之后压缩过一次")
+    check(model.calls["extract"] >= 1, "攒够 5 个未处理轮次之后，批量提取发过请求")
     if compacts:
         first_texts = [b["text"] for b in messages[0]["content"]]
         check(first_texts[0].startswith("[上下文压缩]"), "压缩后第一条是摘要")
@@ -389,10 +412,15 @@ def main() -> int:
         f"模型请求：主对话 {model.calls['main']} 次 · 筛选 {model.calls['select']} 次 · "
         f"提取 {model.calls['extract']} 次 · 摘要 {model.calls['summary']} 次"
     )
+    line(
+        f"批量提取门槛：5 个未处理轮次 或 {memory.EXTRACT_TRIGGER_TOKENS:,} 估算 token；"
+        f"明确要求记忆由 memory 工具当场写入，不等门槛"
+    )
     line(f"演示目录保留着，可以直接打开看：{DEMO_ROOT}")
     update_plan.bind(None)
     bind_agents(None)
     load_skill.bind(None)
+    memory_tool.bind(None)
     return 0 if not failed else 1
 
 

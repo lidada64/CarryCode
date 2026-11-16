@@ -34,7 +34,8 @@
     plan.py            计划状态：存和校验（PlanManager）
     plan_context.py    计划快照：渲染、认快照、判断下一次请求前要不要补
     rules.py           固定规则：项目定位、CaAgent.md 发现与渲染（RuleManager）
-    memory.py          项目记忆：存储、筛选、提取、整理（MemoryManager）
+    memory.py          项目记忆：存储、筛选、提取、整理、明确要求写入（MemoryManager）
+    tools/memory.py    memory 工具：用户明确要求时主模型写记忆的入口
     skills.py          本地 Skill：扫描、校验、快照、按需加载（SkillManager）
     skill_context.py   Skill 目录那一段的措辞（主 / 子 agent 各一份）
     hooks.py           生命周期钩子：session_start / session_end
@@ -60,10 +61,12 @@ import argparse
 import json
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Iterator, TextIO
 
 from . import (
     __version__,
@@ -75,7 +78,7 @@ from . import (
     session_store,
 )
 from .hooks import SESSION_END, SESSION_START, Hooks
-from .memory import MemoryManager
+from .memory import EXTRACT_TRIGGER_TOKENS, EXTRACT_TRIGGER_TURNS, MemoryManager
 from .memory_context import MAX_BLOCK_CHARS, Block, MemoryContext
 from .model import MAX_TOKENS, Model, load_config
 from .permissions import Permissions
@@ -89,6 +92,7 @@ from .skill_context import skill_section
 from .skills import Catalog, SkillManager
 from .subagents import MAX_CONCURRENT, SubAgentManager, format_reports
 from .tools import TOOL_SCHEMAS, bind_agents, dispatch, load_skill, update_plan
+from .tools import memory as memory_tool
 
 MAX_STEPS = 12  # 一回合最多 12 次模型请求：stop_reason 不是 tool_use 就停
 
@@ -112,6 +116,29 @@ def _render(text: str) -> None:
     """渲染一段 markdown。和 _line 用同一把锁，状态行不会插进排版中间。"""
     with _OUTPUT_LOCK:
         render_markdown(text)
+
+
+@contextmanager
+def _waiting(label: str) -> Iterator[None]:
+    """等待记忆请求时显示状态：交互终端覆盖一行，非交互打一行普通文字。
+
+    交互终端结束或出错时把那行擦掉，不留半截；非交互终端没有「擦掉」这回事，
+    只在 stderr 写一句可读的话，不输出 \\r 之类的控制字符。
+    状态只影响观感，不改变请求、结果和统计。
+    """
+    if sys.stdout.isatty():
+        with _OUTPUT_LOCK:
+            sys.stdout.write(f"\r… {label}中 …")
+            sys.stdout.flush()
+        try:
+            yield
+        finally:
+            with _OUTPUT_LOCK:
+                sys.stdout.write("\r" + " " * (len(label) + 10) + "\r")
+                sys.stdout.flush()
+        return
+    _line(f"（{label}中…）", sys.stderr)
+    yield
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +198,9 @@ class Session:
     restored_conversation: bool = False
     store: SessionStore | None = None
     record: SessionLog | None = None
+    # 当前这一轮的会话轮次（会话文件里的 turn，不是子 agent 的计数）。
+    # memory 工具核对来源时要用；不在轮次里调用工具时为 0。
+    current_turn: int = 0
     # 上下文预算：窗口 - 输出预留。第一次用到时才算，测试里可以直接换成小窗口。
     budget: compact.Budget | None = None
     # 最近一次主 agent 请求的用量锚点。压缩之后必须清空：历史整份换过了，
@@ -191,15 +221,18 @@ class Session:
 
         track_context 为假时不动上下文锚点和校准系数：摘要、记忆筛选与提取
         走的就是这条路，它们发的都是临时提示，不能拿来当「当前上下文有多大」的证据。
-        purpose 只影响会话报告里的分项，不改变请求本身。
+        purpose 只影响会话报告里的分项，不改变请求本身；同时记这次请求等了多久。
         """
-        self.stats.record_request(purpose)
         previous = self.context_anchor if track_context else None
         estimated = 0
         if previous is not None and previous.length <= len(messages):
             estimated = compact.base_estimate(messages[previous.length:])
 
-        data = self.model.call(messages, system, tools)
+        started = time.monotonic()
+        try:
+            data = self.model.call(messages, system, tools)
+        finally:
+            self.stats.record_request(purpose, time.monotonic() - started)
         self.stats.record_usage(data.get("usage"))
 
         if track_context:
@@ -557,12 +590,34 @@ def _summary_request(session: Session) -> compact.SummaryRequest:
 
 
 def _memory_request(session: Session):
-    """记忆筛选／提取／整理的请求：同样不带工具、不碰锚点，报告里单独记一项。"""
+    """记忆筛选／提取／整理的请求：不带工具、不碰锚点，报告里按用途分开记。"""
 
-    def request(messages, system, tools):
-        return session.request(messages, system, tools, track_context=False, purpose="memory")
+    def request(messages, system, tools, purpose="memory_select"):
+        return session.request(messages, system, tools, track_context=False, purpose=purpose)
 
     return request
+
+
+def _memory_tool_handler(session: Session):
+    """memory 工具接进来的那一段：把参数交给当前会话的 MemoryManager。
+
+    来源和轮次从会话现场取：当前正在写的那条用户消息已经落盘，工具写在轮次结束之前，
+    不假设这一轮已经有 turn_end。没有会话文件时明确失败，不凭空编来源。
+    """
+
+    def remember(args: dict[str, Any]) -> tuple[str, bool]:
+        manager = session.memory
+        if manager is None:
+            return "这一场没有装配项目记忆：这次没有写入。", True
+        log = session.record
+        return manager.remember(
+            args,
+            log=log,
+            session_id=log.id if log is not None else "",
+            turn=session.current_turn,
+        )
+
+    return remember
 
 
 def _context_size(session: Session, messages: list[dict[str, Any]]) -> int:
@@ -721,6 +776,8 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
 
     log = session.record
     recorder = SessionRecorder(log, log.begin_turn()) if log is not None else None
+    # memory 工具要核对来源：记下这一轮在会话文件里的编号（没有会话文件就是 0）。
+    session.current_turn = recorder.turn if recorder is not None else 0
     user_message = session_history.text_message("user", task)
     # 筛选用的“近期真实对话”是这一轮之前的历史，不含马上要追加的提问。
     recent = list(messages)
@@ -742,7 +799,7 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
             finished = code == 0 and not outcome.exhausted
             recorder.end("completed" if finished else "incomplete")
         # 轮后提取放在结束标记之后：提取只看已经结束的轮次，看到的原文才是完整的。
-        _memory_after_turn(session, log, recorder.turn if recorder is not None else session.stats.turns)
+        _memory_after_turn(session, log)
         return code
     except BaseException:
         _abort_turn(messages, session, mark)
@@ -818,7 +875,7 @@ def _injection_room(session: Session, messages: list[dict[str, Any]]) -> int:
     return min(MAX_BLOCK_CHARS, int(room_tokens * compact.CHARS_PER_TOKEN))
 
 
-def _memory_after_turn(session: Session, log: SessionLog | None, turn: int) -> None:
+def _memory_after_turn(session: Session, log: SessionLog | None) -> None:
     """轮后提取：失败只报，不把这一轮判成失败。"""
     if session.memory is None:
         return
@@ -826,7 +883,6 @@ def _memory_after_turn(session: Session, log: SessionLog | None, turn: int) -> N
         session.memory.after_turn(
             log=log,
             session_id=log.id if log is not None else "",
-            turn=turn,
         )
     except Exception as error:  # 记忆是辅助能力，坏了也不能拖垮主流程
         _line(f"⚠ 记忆：轮后处理出错（{type(error).__name__}: {error}）", sys.stderr)
@@ -1102,6 +1158,10 @@ def repl(
             _line(f"  子 agent 由模型自己用 spawn_agent 派，只读，最多 {MAX_CONCURRENT} 个同时跑。")
             _line("  本地 Skill 放在 .carrycode/skills/<名字>/SKILL.md，模型用 load_skill 按需读正文。")
             _line("  项目规则读 CaAgent.md（全局、项目根、子目录）；项目记忆存在 ~/.carrycode/memory/ 下。")
+            _line(
+                "  用户明确说「记住」时模型用 memory 工具当场写入；普通对话按 "
+                f"{EXTRACT_TRIGGER_TURNS} 轮或 {EXTRACT_TRIGGER_TOKENS:,} token 的门槛批量提取。"
+            )
             _line("  每一轮都会写进会话文件；退出时会打印恢复用的 ID。")
             _line()
             continue
@@ -1176,7 +1236,7 @@ def repl(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="carrycode",
-        description="CarryCode - 最小 agent loop：12 个工具，带对话框",
+        description="CarryCode - 最小 agent loop：13 个工具，带对话框",
     )
     parser.add_argument("prompt", nargs="*", help="要交给模型的任务；不写就进对话框")
     parser.add_argument("--version", action="store_true", help="打印版本")
@@ -1247,7 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
     rules = RuleManager(workspace=Path.cwd(), emit=_line)
     # 项目记忆跟着项目根走：同一个项目的新会话、恢复的会话共用一份；
     # 记忆请求在 Session 装配好之后注入（要用它那把请求锁和那份统计）。
-    memory = MemoryManager(project_root=rules.project_root[0], emit=_line)
+    # status 走终端的等待状态：交互覆盖一行，非交互打一句普通文字。
+    memory = MemoryManager(project_root=rules.project_root[0], emit=_line, status=_waiting)
 
     stats = SessionStats(model=config["model"], workspace=str(Path.cwd()))
     model = Model(config)
@@ -1275,6 +1336,8 @@ def main(argv: list[str] | None = None) -> int:
         store=store,
     )
     memory.bind_request(_memory_request(session))
+    # memory 工具只给主 agent：worker 的白名单里没有它，写记忆始终由主 agent 做。
+    memory_tool.bind(_memory_tool_handler(session))
 
     hooks = Hooks()
     hooks.on(SESSION_END, make_session_report_hook())

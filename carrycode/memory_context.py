@@ -71,10 +71,15 @@ def render(
         body = entry.body
         if len(body) > MAX_ENTRY_CHARS:
             body = body[:MAX_ENTRY_CHARS] + "\n…（正文按上限截断）"
-        source = f"   来源：会话 {entry.source_session} 第 {entry.source_turn} 轮"
+        source_parts = [f"首次记录：会话 {entry.source_session} 第 {entry.source_turn} 轮"]
+        if entry.updated_session and entry.updated_turn:
+            source_parts.append(
+                f"本次修订来自会话 {entry.updated_session} 第 {entry.updated_turn} 轮"
+            )
         replaced = supersedes.get(entry.id)
         if replaced is not None:
-            source += f"；替代此前的修订 {replaced}"
+            source_parts.append(f"替代此前的修订 {replaced}")
+        source = "   来源：" + "；".join(source_parts)
         block = [
             f"{len(items) + 1}. {entry.name}（{entry.type_label}，修订 {entry.revision}，"
             f"更新 {entry.updated[:10]}）",
