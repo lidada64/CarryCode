@@ -1,4 +1,4 @@
-﻿"""模型 → 工具 → 模型的循环，主 agent 和子 agent 共用。
+"""模型 → 工具 → 模型的循环，主 agent 和子 agent 共用。
 
 循环只认外面传进来的几样东西，自己不认识计划、不认识子 agent，也不 print：
 
@@ -36,8 +36,6 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
-from .model import Closed
-
 
 class Recorder(Protocol):
     """主循环愿意写下来的三件事。真正的实现把每件事变成一行 JSONL。"""
@@ -51,14 +49,49 @@ class Recorder(Protocol):
 
 @dataclass(frozen=True)
 class Outcome:
-    """一轮跑完的结果。problem 是给人看的那句话，空字符串表示没有出问题。"""
+    """一轮跑完的结构化结果。
 
+    kind 决定调用方怎么接：
+        final       模型给出普通 final，这一轮正常结束
+        failed      这一轮没给出有效结果（空回复、max_tokens、收尾失败……）
+        exhausted   撞到步数上限
+        cancelled   在外层请求停止后，于安全的边界停下
+
+    code 是旧的退出码口径（0 完成 / 1 没跑完），入口显式从它转换。
+    tool_calls 只数真正开始执行的工具；拒绝、未执行、没开始的调用都不算。
+    problem 是给人看的那句话，空字符串表示没有出问题。
+    """
+
+    kind: str = "final"
     code: int = 0
     final_text: str = ""
     stop_reason: str = ""
     problem: str = ""
     exhausted: bool = False  # 是不是撞到步数上限才停的
     steps: int = 0
+    tool_calls: int = 0
+
+
+KINDS = ("final", "failed", "exhausted", "cancelled")
+
+# 取消时给“还没开始”的调用补的结果：它不是工具返回，历史里必须留着这条占位，
+# 否则 assistant 的 tool_use 没有配对，下一份请求直接不合法。
+CANCELLED_RESULT = "已请求停止：这次工具调用没有开始执行（用户暂停或中断了这一轮）。"
+
+
+def _cancelled(steps: int, tool_calls: int, text: str = "") -> Outcome:
+    return Outcome(
+        kind="cancelled",
+        code=1,
+        final_text=text,
+        problem="（已请求停止：这一轮在安全的边界停下，已经开始的调用都留了结果）",
+        steps=steps,
+        tool_calls=tool_calls,
+    )
+
+
+def _is_cancelled(cancel: threading.Event | None) -> bool:
+    return cancel is not None and cancel.is_set()
 
 
 def run_steps(
@@ -79,16 +112,22 @@ def run_steps(
 
     每次请求前都现算一份 system；主 agent 传进来的是整轮同一份快照，所以同一回合
     里 system 不会因为计划变化而改变。before_step 在同样的位置被调用，用来补齐
-    会话层认为必须出现在上下文里的动态内容（主 agent 只在这里补计划快照）。
+    会话层认为必须出现在上下文里的动态内容（计划快照和 Goal 快照）。
 
     assistant 的原始 blocks（含 thinking 与 tool_use）原样入历史，
     DeepSeek 的 Anthropic 兼容端点要求这样回传。
 
     record 不为空时，assistant 消息在追加进历史、执行工具之前先交给它；
     每个工具执行前记 tool_start，返回后立刻记 tool_result。写失败就抛出去。
+
+    cancel 置位后不再发起下一次请求、也不开始下一个工具调用；已经发出去的同步请求
+    和已经开始执行的工具会让它们先返回。已经开始的调用都留了结果，没开始的调用
+    补一条“没有执行”的占位，历史始终是配对完整的。
     """
+    executed = 0
     for step in range(max_steps):
-        _check_cancel(cancel)
+        if _is_cancelled(cancel):
+            return _cancelled(step, executed)
         if before_step is not None:
             before_step(messages)
         data = request(messages, system(step), tools)
@@ -107,43 +146,79 @@ def run_steps(
         if text and on_text is not None:
             on_text(text, final)
 
+        # 请求是在发出之后才收到停止请求的：响应已经发生，照实记下；但工具一个都
+        # 不开始，给它们补上“没有执行”的结果，历史仍然配对完整。
+        if _is_cancelled(cancel):
+            if tool_calls:
+                results = [_cancel_result(call) for call in tool_calls]
+                for result in results:
+                    if record is not None:
+                        record.tool_result(result)
+                messages.append({"role": "user", "content": results})
+                if on_tools_done is not None:
+                    on_tools_done()
+            return _cancelled(step + 1, executed, text)
+
         # 边界只看 stop_reason：tool_use 表示「还要调工具」，其余都收尾。
         if final:
             if not text:
                 return Outcome(
+                    kind="failed",
                     code=1,
                     stop_reason=str(stop_reason),
                     problem=f"（没有文本，stop_reason={stop_reason}）",
                     steps=step + 1,
+                    tool_calls=executed,
                 )
             if stop_reason == "max_tokens":
                 return Outcome(
+                    kind="failed",
                     code=1,
                     final_text=text,
                     stop_reason=str(stop_reason),
                     problem="（输出被 max_tokens 截断，本轮不算完成）",
                     steps=step + 1,
+                    tool_calls=executed,
                 )
             return Outcome(
+                kind="final",
                 code=0,
                 final_text=text,
                 stop_reason=str(stop_reason),
                 steps=step + 1,
+                tool_calls=executed,
             )
 
         if not tool_calls:
             return Outcome(
+                kind="failed",
                 code=1,
                 stop_reason=str(stop_reason),
                 problem="（stop_reason=tool_use，但没有 tool_use 块）",
                 steps=step + 1,
+                tool_calls=executed,
             )
 
         results: list[dict[str, Any]] = []
-        for call in tool_calls:
-            _check_cancel(cancel)
+        for index, call in enumerate(tool_calls):
+            if _is_cancelled(cancel):
+                # 还没开始的调用补占位结果：同一条 user 消息里保持 tool_use /
+                # tool_result 一一配对，恢复历史时不会出现孤立的调用。
+                for rest in tool_calls[index:]:
+                    result = _cancel_result(rest)
+                    if record is not None:
+                        record.tool_result(result)
+                    results.append(result)
+                if results:
+                    messages.append({"role": "user", "content": results})
+                if on_tools_done is not None:
+                    on_tools_done()
+                return _cancelled(step + 1, executed)
             if record is not None:
                 record.tool_start(call)
+            # 计数点放在“实际开始执行”之前：失败、被拒的调用都算开始过；
+            # 没写进 tool_start 的调用不算。
+            executed += 1
             result = execute(call)
             if record is not None:
                 record.tool_result(result)
@@ -153,17 +228,25 @@ def run_steps(
         if on_tools_done is not None:
             on_tools_done()
 
+    if _is_cancelled(cancel):
+        return _cancelled(max_steps, executed)
     return Outcome(
+        kind="exhausted",
         code=1,
         problem=f"到 {max_steps} 步上限，停止。",
         exhausted=True,
         steps=max_steps,
+        tool_calls=executed,
     )
 
 
-def _check_cancel(cancel: threading.Event | None) -> None:
-    if cancel is not None and cancel.is_set():
-        raise Closed("已请求关闭：这次不再发起请求或工具。")
+def _cancel_result(call: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "tool_result",
+        "tool_use_id": call.get("id", ""),
+        "content": CANCELLED_RESULT,
+        "is_error": True,
+    }
 
 
 def _text_of(blocks: list[dict[str, Any]]) -> str:
@@ -216,6 +299,7 @@ def synthesize(
     system: str,
     report_text: str,
     record: Recorder | None = None,
+    cancel: threading.Event | None = None,
 ) -> str:
     """把报告塞进上下文，再请求一次模型，返回最终答复文本（空字符串＝没综合成功）。
 
@@ -226,7 +310,12 @@ def synthesize(
 
     记录要按“最后到底留没留”来写：临时加进去的 user 提示如果被撤掉，就一条都不记；
     成功留在历史里的请求和答复一起记。所以记录动作放在决定之后，不做撤销事件。
+
+    cancel 置位时不发这次请求；请求在途时收到停止请求，就把临时提示撤掉、不保留
+    半截综合结果。
     """
+    if _is_cancelled(cancel):
+        return ""
     intro, merged, keep = _push_user_text(messages, f"{REPORT_INTRO}\n\n{report_text}")
     try:
         data = request(messages, system, [])
@@ -234,6 +323,10 @@ def synthesize(
         # 请求没成：临时提示从历史里撤掉，别留下无人回复的 user 消息
         _withdraw_user_text(messages, merged, keep)
         raise
+
+    if _is_cancelled(cancel):
+        _withdraw_user_text(messages, merged, keep)
+        return ""
 
     blocks = [block for block in data.get("content") or [] if isinstance(block, dict)]
     text = _text_of(blocks)
@@ -278,19 +371,28 @@ def conclude(
     request: Callable[..., dict[str, Any]],
     system: str,
     record: Recorder | None = None,
+    cancel: threading.Event | None = None,
 ) -> str:
     """步数用完时的收尾请求：不带工具，只把已经查到的东西说完。
 
     成功时把这一问一答留在历史里；没答出来（空文本、还想要工具、被 max_tokens
     截断）就整段撤掉，不在历史里留一条没人回复的 user 消息。返回空字符串表示
     没拿到有效结论。记录只在成功时写一次，撤掉的那次什么都不留。
+
+    cancel 置位时不发这次请求；请求在途时收到停止请求，同样整段撤掉。
     """
+    if _is_cancelled(cancel):
+        return ""
     intro, merged, keep = _push_user_text(messages, WRAP_UP_INTRO)
     try:
         data = request(messages, system, [])
     except BaseException:
         _withdraw_user_text(messages, merged, keep)
         raise
+
+    if _is_cancelled(cancel):
+        _withdraw_user_text(messages, merged, keep)
+        return ""
 
     blocks = [block for block in data.get("content") or [] if isinstance(block, dict)]
     text = _text_of(blocks)

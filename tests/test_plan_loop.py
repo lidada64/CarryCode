@@ -117,8 +117,8 @@ class SessionFixture(unittest.TestCase):
             patch.object(cli, "render_markdown", lambda text: None),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            code = cli.run_turn(messages, task, session)
-        return code, messages
+            result = cli.run_turn(messages, task, session)
+        return result.code, messages
 
 
 class PlanLoopTest(SessionFixture):

@@ -771,9 +771,11 @@ class TurnFixture(unittest.TestCase):
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            code = cli.run_turn(messages, task, session)
+            result = cli.run_turn(messages, task, session)
         return {
-            "code": code,
+            "code": result.code,
+            "kind": result.kind,
+            "tool_calls": result.tool_calls,
             "messages": messages,
             "shown": shown,
             "stdout": out.getvalue(),

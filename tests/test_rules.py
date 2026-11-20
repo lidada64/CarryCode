@@ -259,10 +259,10 @@ class PromptWiringTest(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            code = cli._wrap_up([], session, 1, agent_loop.Outcome(code=0), [], system, None)
+            result = cli._wrap_up([], session, 1, agent_loop.Outcome(code=0), [], system, None)
             answer = cli._conclude_turn([], session, system, None)
 
-        self.assertEqual(code, 0)
+        self.assertEqual(result.code, 0)
         self.assertEqual(answer, "收尾")
         self.assertTrue(captured)
         for prompt in captured:

@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from carrycode import compact, memory, memory_context, plan_context, session_history, session_store
+from carrycode import compact, memory, plan_context, session_history, session_store
 from carrycode import __main__ as cli
 from carrycode.permissions import Permissions
 from carrycode.plan import PlanManager
@@ -177,7 +177,7 @@ class LoopCase(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            return cli.run_turn(messages, task, session)
+            return cli.run_turn(messages, task, session).code
 
     def records(self, log) -> list[dict]:
         return [record.data for record in session_store.read_records(log.path).records]

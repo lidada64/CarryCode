@@ -11,14 +11,15 @@
 
     1. identity       身份与语言风格
     2. work_rules     工具、审批、计划、子 agent、记忆优先级
-    3. environment    工作区和操作系统
-    4. project_rules  本回合的 CaAgent.md 快照
-    5. skill_catalog  本回合的 Skill 目录（只有名字和简介，正文按需 load）
+    3. goal_rules     只在 Goal 回合出现：跨回合目标的规矩
+    4. environment    工作区和操作系统
+    5. project_rules  本回合的 CaAgent.md 快照
+    6. skill_catalog  本回合的 Skill 目录（只有名字和简介，正文按需 load）
 
 为什么计划不在里面：计划每一步都可能变。放进 system 等于每一步都换请求开头，
 前缀缓存全部作废，同一回合的前后两份请求还会收到不同的固定指令。现在 system
 只有稳定规则，计划靠 update_plan 的工具结果和会话层追加的快照进入消息历史
-（见 plan_context.py）。
+（见 plan_context.py）。Goal 也只把状态放消息，system 里只有这一节的固定规矩。
 
 快照的边界：Environment、规则正文、Skill 目录正文都是构造时定下来的值，
 Prompt.render() 不读盘、不读计划、不看时间，同一份快照重复组装逐字相同。
@@ -37,7 +38,14 @@ ROLE_MAIN = "main"
 ROLE_WORKER = "worker"
 
 # section 名字和顺序都写死：测试按它断言，改顺序等于改请求开头。
-MAIN_SECTIONS = ("identity", "work_rules", "environment", "project_rules", "skill_catalog")
+MAIN_SECTIONS = (
+    "identity",
+    "work_rules",
+    "goal_rules",
+    "environment",
+    "project_rules",
+    "skill_catalog",
+)
 WORKER_SECTIONS = (
     "worker_identity",
     "worker_rules",
@@ -108,6 +116,29 @@ def worker_rules() -> str:
 7. 不要说改过任何文件——改代码是主 agent 的事。用中文写。"""
 
 
+def goal_rules() -> str:
+    """Goal 回合的固定规矩。只在 Goal 回合进 system，普通回合一个字都不出现。
+
+    状态和计划都不在这里（它们在消息里的快照中）；这里只写“这个回合和普通回合
+    有什么不同”，同一回合内逐字不变。
+    """
+    return f"""当前在 Goal 回合：用户给了一个跨回合的目标，程序会在普通 final 之后继续开下一轮。
+1. 目标原文属于用户：不能改写、删掉或假装已经满足；要换目标请用户先 /goal clear。
+2. 先看 get_goal 拿最新状态。needs_replan 为真时，先 update_plan 提交一份非空计划，
+   再 update_goal set_criteria 提交完成标准；创建 Goal 之后没更新过计划时设标准会被拒。
+3. 普通 final 只结束这一轮，不等于目标完成；Goal 还是 active 就会自动续跑。
+   不要把“这轮先做到这里”当成完成，也不要因此停止。
+4. 缺信息、需要用户决定时，用 update_goal blocked 写清具体问题再停；
+   不要猜用户的意思，也不要把问题藏在普通回答里。
+5. 全部 Todo 完成、每条标准都有实际检查时，用 update_goal completed 提交摘要和
+   逐条检查说明：写实际跑过的命令、读过的文件或看到的结果，不要编。
+6. 计划有大改时先 update_plan；只补真正缺少的步骤，不要把已有条目复制一遍。
+7. 续跑和恢复都沿用已有计划：已有条目带 id 原样保留，从下一个未完成的 Todo
+   接着做；不要重建整张计划，也不要因为恢复就重新规划。
+8. Goal 和计划都以带「{SNAPSHOT_MARKER}」标记的最新快照为准。"""
+
+
+
 @dataclass(frozen=True)
 class Environment:
     """环境信息。platform / shell 为空时只渲染工作区（子 agent 不需要 shell）。"""
@@ -165,16 +196,19 @@ def main_prompt(
     max_concurrent: int,
     rules_text: str = "",
     skills_text: str = "",
+    goal_text: str = "",
 ) -> Prompt:
-    """主 agent 的 system：身份、规则、环境、项目规则、Skill 目录。
+    """主 agent 的 system：身份、规则、Goal 规矩、环境、项目规则、Skill 目录。
 
-    rules_text / skills_text 都是本回合的快照正文，空字符串表示这一轮没有。
+    rules_text / skills_text / goal_text 都是本回合的快照正文，空字符串表示这一轮
+    没有。goal_text 只有 Goal 回合才传，普通回合的 system 和以前逐字相同。
     """
     return Prompt(
         role=ROLE_MAIN,
         sections=(
             Section("identity", IDENTITY),
             Section("work_rules", work_rules(max_concurrent)),
+            Section("goal_rules", goal_text),
             Section("environment", environment.render()),
             Section("project_rules", _project_rules(rules_text)),
             Section("skill_catalog", skills_text),

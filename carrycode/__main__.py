@@ -13,13 +13,15 @@
     python -m carrycode "看看这个目录"        # 一次性跑完就退出，结束时打印会话 ID
 
     对话框里：/help 看命令，/sessions 列会话，/resume <id> 恢复，
-    /new 开新会话，/memory 看项目记忆，/context 看上下文占用，/compact 立刻压一次，
+    /new 开新会话，/goal 看或管理跨回合目标，/memory 看项目记忆，
+    /context 看上下文占用，/compact 立刻压一次，
     /exit 或 Ctrl-D 退出，Ctrl-C 中断当前轮
 
 配置：先读仓库根的 .env，再用同名环境变量覆盖
 
     ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL
     CARRYCODE_SESSION_DIR（可选）换一个会话目录，测试和演示用
+    CARRYCODE_PLAIN_UI=1（可选）强制纯文本界面，不画常驻 Goal 栏
 
 文件分工：
 
@@ -33,6 +35,10 @@
     prompt.py          system 的具名 section 与组装（每回合组装一次，整轮复用）
     plan.py            计划状态：存和校验（PlanManager）
     plan_context.py    计划快照：渲染、认快照、判断下一次请求前要不要补
+    goal.py            目标状态：GoalManager（规划门槛、完成校验、暂停/恢复）
+    goal_context.py    Goal 快照、/goal 状态和终端常驻栏的呈现
+    goal_runner.py     Goal 调度：自动续跑、空转保护、协作式暂停
+    terminal.py        终端界面：常驻 Goal 栏、唯一输入线程、审批问答
     rules.py           固定规则：项目定位、CaAgent.md 发现与渲染（RuleManager）
     memory.py          项目记忆：存储、筛选、提取、整理、明确要求写入（MemoryManager）
     tools/memory.py    memory 工具：用户明确要求时主模型写记忆的入口
@@ -46,13 +52,14 @@
     tools/__init__.py  装配：装哪几个工具、按什么顺序（唯一能改顺序的地方）
     tools/<name>.py    单个工具：三件套 NAME / SCHEMA / run
 
-工具清单在模块加载时装一次，之后不再改。这样每次请求发出去的工具说明都一样，
-模型服务端的前缀缓存才认得出来；要改顺序或改说明，等于让前缀失效，得当成一次
-有代价的变更来做。
+工具清单在模块加载时装一次，之后不再改。普通回合 13 个工具；Goal 回合多两个
+（get_goal / update_goal），schema 和 dispatch 两处都只在那时放开。这样每次请求
+发出去的工具说明都一样，模型服务端的前缀缓存才认得出来；要改顺序或改说明，
+等于让前缀失效，得当成一次有代价的变更来做。
 
-system 每个回合开头组装一次（见 prompt.py）：身份、稳定规则、环境、项目规则、
-Skill 目录。同一回合内主步骤、收尾、综合都用同一份，计划更新也不会改它。计划
-和记忆这类动态上下文走消息，按需追加，历史仍然只追加。
+system 每个回合开头组装一次（见 prompt.py）：身份、稳定规则、Goal 规矩（只有
+Goal 回合有）、环境、项目规则、Skill 目录。同一回合内主步骤、收尾、综合都用
+同一份，计划和 Goal 更新也不会改它；两者的状态都走消息里的快照。
 """
 
 from __future__ import annotations
@@ -62,8 +69,8 @@ import json
 import sys
 import threading
 import time
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, TextIO
@@ -72,11 +79,14 @@ from . import (
     __version__,
     agent_loop,
     compact,
+    goal_context,
     plan_context,
     prompt,
     session_history,
     session_store,
 )
+from .goal import GoalError, GoalManager
+from .goal_runner import GoalRunner
 from .hooks import SESSION_END, SESSION_START, Hooks
 from .memory import EXTRACT_TRIGGER_TOKENS, EXTRACT_TRIGGER_TURNS, MemoryManager
 from .memory_context import MAX_BLOCK_CHARS, Block, MemoryContext
@@ -91,7 +101,16 @@ from .session_store import SessionError, SessionLog, SessionStore
 from .skill_context import skill_section
 from .skills import Catalog, SkillManager
 from .subagents import MAX_CONCURRENT, SubAgentManager, format_reports
-from .tools import TOOL_SCHEMAS, bind_agents, dispatch, load_skill, update_plan
+from .terminal import Terminal, goal_bar_enabled
+from .tools import (
+    GOAL_TOOL_SCHEMAS,
+    TOOL_SCHEMAS,
+    bind_agents,
+    bind_goal,
+    dispatch,
+    load_skill,
+    update_plan,
+)
 from .tools import memory as memory_tool
 
 MAX_STEPS = 12  # 一回合最多 12 次模型请求：stop_reason 不是 tool_use 就停
@@ -103,9 +122,26 @@ MAX_STEPS = 12  # 一回合最多 12 次模型请求：stop_reason 不是 tool_u
 
 _OUTPUT_LOCK = threading.Lock()
 
+# 交互对话框启动后指向这一场的 Terminal；run_turn 的测试和一次性任务没有它，
+# 输出就走下面的默认路径（stdout / stderr，不加任何光标控制）。
+_CURRENT_TERMINAL: Any = None
+
 
 def _line(text: str = "", file: TextIO | None = None) -> None:
-    """整行一次写出去。子 agent 在自己的线程里也调它，所以加锁。"""
+    """整行一次写出去。子 agent 在自己的线程里也调它，所以加锁。
+
+    对话框里统一交给 Terminal：交互模式会把常驻 Goal 栏挪开再写回，
+    非交互模式仍然按 stdout / stderr 分流（测试靠这个断言 stderr）。
+    """
+    terminal = _CURRENT_TERMINAL
+    if terminal is not None:
+        if terminal.interactive:
+            terminal.write_line(text)
+        elif file is not None:
+            terminal.write_error(text)
+        else:
+            terminal.write_line(text)
+        return
     stream = file or sys.stdout
     with _OUTPUT_LOCK:
         stream.write(text + "\n")
@@ -114,18 +150,35 @@ def _line(text: str = "", file: TextIO | None = None) -> None:
 
 def _render(text: str) -> None:
     """渲染一段 markdown。和 _line 用同一把锁，状态行不会插进排版中间。"""
+    terminal = _CURRENT_TERMINAL
+    if terminal is not None:
+        terminal.render(lambda: _render_now(text))
+        return
+    _render_now(text)
+
+
+def _render_now(text: str) -> None:
     with _OUTPUT_LOCK:
         render_markdown(text)
 
 
 @contextmanager
 def _waiting(label: str) -> Iterator[None]:
-    """等待记忆请求时显示状态：交互终端覆盖一行，非交互打一行普通文字。
+    """等待记忆请求时显示状态：交互终端在常驻栏上方显示，非交互退化。
 
-    交互终端结束或出错时把那行擦掉，不留半截；非交互终端没有「擦掉」这回事，
-    只在 stderr 写一句可读的话，不输出 \\r 之类的控制字符。
-    状态只影响观感，不改变请求、结果和统计。
+    交互终端由 Terminal 负责画和擦；非交互终端仍然只在 stderr 写一句可读的话，
+    不输出 \\r 之类的控制字符。状态只影响观感，不改变请求、结果和统计。
     """
+    terminal = _CURRENT_TERMINAL
+    if terminal is not None and terminal.interactive:
+        with terminal.status(f"{label}中"):
+            yield
+        return
+    if terminal is not None:
+        # 纯文本界面不做 \r 覆盖：一行普通文字，和现有非交互终端一致。
+        _line(f"（{label}中…）", sys.stderr)
+        yield
+        return
     if sys.stdout.isatty():
         with _OUTPUT_LOCK:
             sys.stdout.write(f"\r… {label}中 …")
@@ -151,17 +204,20 @@ def make_system(
     catalog: Catalog,
     rules: RulesSnapshot | None = None,
     workspace: Path | None = None,
+    goal_mode: bool = False,
 ) -> prompt.Prompt:
     """给这一轮组装 system。输入全是快照，组装完就不再变。
 
     同一份快照重复组装逐字相同：主步骤、收尾、综合都用这一份对象，计划更新也
     不会改动它。下一轮要换内容（规则、Skill 目录、环境），重新调一次。
+    goal_mode 只影响有没有 goal_rules 这一节；普通回合的 system 和以前逐字相同。
     """
     return prompt.main_prompt(
         prompt.Environment.current(workspace),
         max_concurrent=MAX_CONCURRENT,
         rules_text=rules.render() if rules is not None else "",
         skills_text=skill_section(catalog),
+        goal_text=prompt.goal_rules() if goal_mode else "",
     )
 
 
@@ -191,6 +247,12 @@ class Session:
     rules: RuleManager | None = None
     # 项目记忆：条目在用户目录，按项目隔离。request 由入口在装配完成后注入。
     memory: MemoryManager | None = None
+    # 当前 Goal：只活在进程内存里；会话切换、/new、退出都会清掉。
+    goal: GoalManager | None = None
+    # 终端界面：常驻 Goal 栏、输入线程、审批问答都走它。不是交互终端时为 None。
+    terminal: Any = None
+    # 这一轮收到停止请求时置位：审批等待和模型请求边界都看它。
+    current_cancel: threading.Event | None = None
     # 注入集合：哪些记忆块还在当前上下文里、哪些版本已经发过。
     memory_context: MemoryContext = field(default_factory=MemoryContext)
     # 恢复出来的会话只带对话文字；中断后对齐内存时也要按这个视图重建，
@@ -230,7 +292,8 @@ class Session:
 
         started = time.monotonic()
         try:
-            data = self.model.call(messages, system, tools)
+            with self.activity("等待模型响应"):
+                data = self.model.call(messages, system, tools)
         finally:
             self.stats.record_request(purpose, time.monotonic() - started)
         self.stats.record_usage(data.get("usage"))
@@ -242,6 +305,20 @@ class Session:
             # 没有 usage 就不设锚点：宁可用估算，也不能拿 0 当真实值
             self.context_anchor = compact.Anchor(length=len(messages), total=total) if total else None
         return data
+
+    def activity(self, label: str):
+        """终端上显示“正在等什么”；没有交互终端时什么都不做。
+
+        暂停请求发生在请求或工具在途的时候，界面靠这一行说清还在等哪一步，
+        而不是让人以为已经停住了。
+        """
+        terminal = self.terminal
+        if terminal is None or not getattr(terminal, "interactive", False):
+            return nullcontext()
+        try:
+            return terminal.status(label)
+        except Exception:
+            return nullcontext()
 
 
 class SessionRecorder:
@@ -300,15 +377,26 @@ def _describe_call(call: dict[str, Any]) -> str:
     return f"{name}: {detail}"
 
 
-def _ask_permission(request) -> str:
-    """屏幕上问一次审批。只负责显示和读一个答案，判断全在 permissions.py。"""
-    _line()
-    _line(request.question)
-    for line in request.lines:
-        _line(f"  {line}")
-    if "a" in request.options:
-        _line(f"  a = 本会话不再问：{request.remember_label}")
+def _ask_permission(session: Session, request) -> str:
+    """屏幕上问一次审批。只负责显示和读一个答案，判断全在 permissions.py。
+
+    交互终端走 Terminal.ask：问题块写进对话区，输入行换成 [y/N]，回答由唯一的
+    输入线程读；暂停请求可以取消这次等待（按拒绝处理，不当作批准）。
+    非交互终端保持原来的 input()，没有第二个线程和它抢终端。
+    """
     shown = "/".join("N" if option == "n" else option for option in request.options)
+    lines = [request.question]
+    lines.extend(f"  {line}" for line in request.lines)
+    if "a" in request.options:
+        lines.append(f"  a = 本会话不再问：{request.remember_label}")
+
+    terminal = session.terminal
+    if terminal is not None and getattr(terminal, "interactive", False):
+        return terminal.ask(lines, request.options, cancel=session.current_cancel)
+
+    _line()
+    for line in lines:
+        _line(line)
     try:
         answer = input(f"[{shown}] ").strip().lower()
     except EOFError:
@@ -497,7 +585,9 @@ def _print_history_item(item: session_history.DisplayItem) -> None:
         _line(f"› {item.text}")
         _line()
     elif item.kind == "internal":
-        label = {"synthesize": "综合", "conclude": "收尾"}.get(item.name, "内部")
+        label = {"synthesize": "综合", "conclude": "收尾", "goal": "Goal 续跑"}.get(
+            item.name, "内部"
+        )
         _line(f"（内部：{label}请求，页面上不展开，恢复模型上下文时保留）")
         _line()
     elif item.kind == "text":
@@ -650,6 +740,7 @@ def _compress(
     if new is None:
         session.context_anchor = anchor
         return None, before
+    _ensure_goal_visible(new, session)
     _ensure_plan_visible(new, session)
     return new, before
 
@@ -742,12 +833,26 @@ def _show_context(session: Session, messages: list[dict[str, Any]]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int:
-    """把一条任务追加进历史再跑，跑完做回合收尾。
+def run_turn(
+    messages: list[dict[str, Any]],
+    task: str,
+    session: Session,
+    *,
+    internal: str | None = None,
+    goal_mode: bool = False,
+    cancel: threading.Event | None = None,
+) -> agent_loop.Outcome:
+    """把一条任务追加进历史再跑，跑完做回合收尾，返回结构化的 Outcome。
 
     开跑之前先刷新 Skill 目录和项目规则，再用这两份快照组装这一轮的 system：
     主步骤、收尾、综合、这一轮起的子 agent 用的是同一份（子 agent 那份是白名单
     视图），中途改文件要到下一轮才生效。
+
+    internal 标记程序自己追加的消息（Goal 续跑）：它照样进模型上下文和会话文件，
+    但不是用户说过的真实输入，不作为会话标题，也不进恢复时的对话视图。
+
+    goal_mode 会多给两件东西：system 里的 goal_rules 一节，以及 get_goal /
+    update_goal 两个工具（schema 与 dispatch 两处都只在这一回合放开）。
 
     落盘顺序：用户提问先写进会话文件，写成功才发请求；之后 assistant 消息、每个
     tool_start / tool_result 边走边写。任何一次写失败都立刻停下，不让界面上的东西
@@ -761,6 +866,9 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
     同时给这一轮起的子 agent 发关闭请求——只请求，不等，别把中断卡在在途请求上。
     计划不跟着回退：它不属于历史，被中断的那一轮里 update_plan 做过的改动留着，
     下一份请求之前会检查可见性，缺快照就补一份。
+
+    cancel 是协作式停止信号：run_steps 在请求和工具边界检查它，取消时仍会走完
+    记录和收尾，返回 kind="cancelled" 的 Outcome，不抛异常。
     """
     session.stats.turns += 1
     turn = session.subagents.begin_turn()
@@ -772,12 +880,14 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
     rules_text = rules.render() if rules is not None else ""
     session.subagents.set_rules(rules_text)
     # system 只组装这一次：同一回合内计划更新也不会改变它。
-    system = make_system(catalog=catalog, rules=rules)
+    system = make_system(catalog=catalog, rules=rules, goal_mode=goal_mode)
 
     log = session.record
     recorder = SessionRecorder(log, log.begin_turn()) if log is not None else None
     # memory 工具要核对来源：记下这一轮在会话文件里的编号（没有会话文件就是 0）。
     session.current_turn = recorder.turn if recorder is not None else 0
+    previous_cancel = session.current_cancel
+    session.current_cancel = cancel
     user_message = session_history.text_message("user", task)
     # 筛选用的“近期真实对话”是这一轮之前的历史，不含马上要追加的提问。
     recent = list(messages)
@@ -786,25 +896,59 @@ def run_turn(messages: list[dict[str, Any]], task: str, session: Session) -> int
     try:
         # 先写用户提问：写不进去就不发请求，界面上没出现的东西也不算发生过。
         if recorder is not None:
-            recorder.message(user_message)
+            recorder.message(user_message, internal=internal)
         session_history.append_message(messages, user_message)
         # 提问之后、主请求之前：选这一轮相关的记忆，追加成一块（不改写历史）。
         _inject_memory(session, messages, task, recent, turn, recorder)
-        outcome, held = _main_steps(messages, session, turn, system, recorder)
-        # 压缩放在收尾之前：收尾可能还要再发一次请求，先压完那次请求会轻松些
-        maybe_compact(messages, session, recorder)
-        code = _wrap_up(messages, session, turn, outcome, held, system, recorder)
+        outcome, held = _main_steps(
+            messages, session, turn, system, recorder, goal_mode=goal_mode, cancel=cancel
+        )
+        # 压缩放在收尾之前：收尾可能还要再发一次请求，先压完那次请求会轻松些。
+        # 停止请求之后不再发摘要请求：暂停收尾要尽快结束，历史保持原样。
+        if outcome.kind != "cancelled":
+            maybe_compact(messages, session, recorder)
+        result = _wrap_up(
+            messages,
+            session,
+            turn,
+            outcome,
+            held,
+            system,
+            recorder,
+            cancel=cancel,
+            goal_mode=goal_mode,
+        )
         if recorder is not None:
-            # 撞到步数上限的轮次哪怕收尾成功，也只算“消息完整、任务没做完”。
-            finished = code == 0 and not outcome.exhausted
+            # 只有普通 final 才算这一轮完成；撞步数上限、被停止、没跑完都算不完整。
+            finished = result.kind == "final" and result.code == 0
             recorder.end("completed" if finished else "incomplete")
         # 轮后提取放在结束标记之后：提取只看已经结束的轮次，看到的原文才是完整的。
-        _memory_after_turn(session, log)
-        return code
+        # 停止请求之后不再发提取请求，别把“暂停”拖成一次新的模型等待。
+        if result.kind != "cancelled":
+            _memory_after_turn(session, log)
+        return result
     except BaseException:
         _abort_turn(messages, session, mark)
         session.subagents.request_close_turn(turn)
         raise
+    finally:
+        session.current_cancel = previous_cancel
+
+
+def _ensure_goal_visible(messages: list[dict[str, Any]], session: Session) -> None:
+    """请求之前补齐 Goal 快照：有效历史里最后一份不是当前状态时追加一份。
+
+    和计划快照同一个调用点（agent_loop 的 before_step）：上一批 tool_result 已经
+    全部进历史、下一个请求还没发，所以不会插进一组 tool_use / tool_result 中间。
+    没有 Goal 时只在旧快照还在历史里时补一份“没有 Goal”的清除标记；本来就没提过
+    Goal 的会话不会多出一行。
+    """
+    if session.goal is None:
+        return
+    text = goal_context.pending_snapshot(messages, session.goal)
+    if text is None:
+        return
+    session_history.append_message(messages, session_history.text_message("user", text))
 
 
 def _ensure_plan_visible(messages: list[dict[str, Any]], session: Session) -> None:
@@ -929,17 +1073,24 @@ def _main_steps(
     turn: int,
     system: prompt.Prompt,
     recorder: SessionRecorder | None = None,
+    *,
+    goal_mode: bool = False,
+    cancel: threading.Event | None = None,
 ) -> tuple[agent_loop.Outcome, list[str]]:
     """主 agent 的常规回合：跑到模型收尾，或者用满 MAX_STEPS。
 
     system 是本回合开头组装的那一份快照：每次请求都原样发同一份，计划更新也不会
-    改动它。计划快照在 before_step 里补进消息（缺了才补），所以同一回合里 system
-    不变，变的是消息。
+    改动它。计划和 Goal 快照在 before_step 里补进消息（缺了才补），所以同一回合里
+    system 不变，变的是消息。
+
+    goal_mode 时换成完整工具清单（多两个 Goal 工具），dispatch 也显式放行它们；
+    普通回合两份清单都不给，模型看不到也调不到。
 
     模型准备收尾的那段文本先压着不发（held）：这一回合还有子 agent 没交报告的话，
     等收齐了再让它综合；没有的话当场就发。
     """
     held: list[str] = []
+    schemas = GOAL_TOOL_SCHEMAS if goal_mode else TOOL_SCHEMAS
 
     def render_system(step: int) -> str:
         return system.render()
@@ -953,24 +1104,35 @@ def _main_steps(
             _line()
 
     def execute(call: dict[str, Any]) -> dict[str, Any]:
+        name = str(call.get("name") or "")
         _line(f"→ {_describe_call(call)}")
-        result = dispatch(call, session.permissions)
+        with session.activity(f"执行工具 {name or '?'}"):
+            if goal_mode:
+                # Goal 工具只在 Goal 回合放行；普通回合连 allow_goal 都不传。
+                result = dispatch(call, session.permissions, allow_goal=True)
+            else:
+                result = dispatch(call, session.permissions)
         mark = "失败" if result["is_error"] else "ok"
         _line(f"← {mark} · {len(result['content'])} 字符")
-        session.stats.record_tool(str(call.get("name") or ""), bool(result["is_error"]))
+        session.stats.record_tool(name, bool(result["is_error"]))
         return result
+
+    def before_step(current: list[dict[str, Any]]) -> None:
+        _ensure_goal_visible(current, session)
+        _ensure_plan_visible(current, session)
 
     outcome = agent_loop.run_steps(
         messages,
         request=session.request,
         system=render_system,
-        tools=TOOL_SCHEMAS,
+        tools=schemas,
         execute=execute,
         max_steps=MAX_STEPS,
         on_text=on_text,
         on_tools_done=_line,
-        before_step=lambda current: _ensure_plan_visible(current, session),
+        before_step=before_step,
         record=recorder,
+        cancel=cancel,
     )
     return outcome, held
 
@@ -983,9 +1145,15 @@ def _wrap_up(
     held: list[str],
     system: prompt.Prompt,
     recorder: SessionRecorder | None = None,
-) -> int:
-    """回合收尾：收子 agent 的报告，必要时再请求一次综合。
+    *,
+    cancel: threading.Event | None = None,
+    goal_mode: bool = False,
+) -> agent_loop.Outcome:
+    """回合收尾：收子 agent 的报告，必要时再请求一次综合，返回结构化结果。
 
+    - 请求停止：先把这一轮起的 worker 关掉、等它们退出，不综合、不保留半截报告；
+    - Goal 回合撞到步数上限：这一轮收在这里，不再发“工具已经收起来”的收尾请求，
+      下一轮由 GoalRunner 用续跑消息接着做；
     - 正常收尾、还有没交付的报告：等 worker 全停 → 报告注入历史 → 综合 → 发最终答复；
     - 用满步数、还有没交付的报告：额外给一次综合请求（同样不带工具）；
     - 用满步数、没有报告可收：再要一次不带工具的收尾请求，把已经查到的东西说完；
@@ -995,9 +1163,21 @@ def _wrap_up(
     综合和收尾请求用本轮同一份 system（不再重新组装，也不重新拼计划），
     本身也进会话文件（record），但只在它们真的留在历史里时写。
     """
+    if outcome.kind == "cancelled":
+        _close_turn_workers(session, turn)
+        return outcome
+
     if not session.subagents.has_pending(turn):
         if outcome.exhausted:
-            answer = _conclude_turn(messages, session, system, recorder)
+            if goal_mode:
+                # Goal 会在下一轮继续。这里再发一次“工具收起来、给结论”的请求，
+                # 会把一条“这一轮结束了”的指令留在历史里，下一轮模型容易重新规划。
+                # 界面上由 GoalRunner 统一说明“到步数上限，继续下一轮”。
+                _show_held(held)
+                return outcome
+            answer = _conclude_turn(messages, session, system, recorder, cancel=cancel)
+            if _stop_requested(cancel):
+                return _stopped(outcome)
             if answer:
                 _show_held(held)
                 _line(
@@ -1006,18 +1186,20 @@ def _wrap_up(
                     sys.stderr,
                 )
                 _render(answer)
-                return 0
+                return replace(outcome, code=0, final_text=answer)
         _show_held(held)
         if outcome.problem:
             _line(outcome.problem, sys.stderr)
-        return outcome.code
+        return outcome
 
     reports = session.subagents.await_turn(turn)
+    if _stop_requested(cancel):
+        return _stopped(outcome)
     if not reports:
         _show_held(held)
         if outcome.problem:
             _line(outcome.problem, sys.stderr)
-        return outcome.code
+        return outcome
 
     report_text = format_reports(reports)
     if outcome.code == 0 or outcome.exhausted:
@@ -1028,21 +1210,48 @@ def _wrap_up(
                 system=system.render(),
                 report_text=report_text,
                 record=recorder,
+                cancel=cancel,
             )
         except SessionError:
             # 保存失败要走 run_turn 的中断路径；不能当成“综合请求失败”吞掉
             raise
         except RuntimeError as error:
             _show_unfinished(held, report_text, f"综合请求失败：{error}")
-            return 1
+            return replace(outcome, kind="failed", code=1, problem=str(error))
+        if _stop_requested(cancel):
+            return _stopped(outcome)
         if answer:
             _render(answer)
-            return 0
+            return replace(outcome, code=0, final_text=answer)
         _show_unfinished(held, report_text, "模型没有给出有效答复")
-        return 1
+        return replace(outcome, kind="failed", code=1, problem="综合没有给出有效答复")
 
     _show_unfinished(held, report_text, outcome.problem or "这一回合没跑完")
-    return outcome.code
+    return outcome
+
+
+def _stop_requested(cancel: threading.Event | None) -> bool:
+    return cancel is not None and cancel.is_set()
+
+
+def _stopped(outcome: agent_loop.Outcome) -> agent_loop.Outcome:
+    """把已经收尾的结果改写成 cancelled，保留步数和工具计数。"""
+    return replace(
+        outcome,
+        kind="cancelled",
+        code=1,
+        problem="（已请求停止：这一轮在安全的边界停下，已经开始的调用都留了结果）",
+    )
+
+
+def _close_turn_workers(session: Session, turn: int) -> None:
+    """停止时关掉这一轮起的子 agent 并等它们退出，报告不再合并。"""
+    if not session.subagents.has_pending(turn):
+        return
+    _line("（正在关闭这一轮的子 agent，暂停前不再合并它们的报告）", sys.stderr)
+    session.subagents.request_close_turn(turn)
+    with session.activity("等待子 agent 退出"):
+        session.subagents.await_turn(turn)
 
 
 def _show_held(held: list[str]) -> None:
@@ -1057,10 +1266,13 @@ def _conclude_turn(
     session: Session,
     system: prompt.Prompt,
     recorder: SessionRecorder | None = None,
+    *,
+    cancel: threading.Event | None = None,
 ) -> str:
     """步数用完、又没有子 agent 报告要收：再要一次不带工具的结论。
 
     请求失败或没拿到有效文本就返回空字符串，调用方照旧报"没跑完"。
+    cancel 置位时不发这次请求；请求途中收到停止请求就整段撤掉。
     """
     try:
         return agent_loop.conclude(
@@ -1068,6 +1280,7 @@ def _conclude_turn(
             request=session.request,
             system=system.render(),
             record=recorder,
+            cancel=cancel,
         )
     except SessionError:
         raise  # 保存失败不在这里吞：交给 run_turn 收尾
@@ -1097,7 +1310,107 @@ def _show_unfinished(held: list[str], report_text: str, problem: str) -> None:
 
 def run(task: str, session: Session, messages: list[dict[str, Any]] | None = None) -> int:
     """一次性：跑完就退出（退出码 0 完成 / 1 没跑完）。"""
-    return run_turn(messages if messages is not None else [], task, session)
+    return run_turn(messages if messages is not None else [], task, session).code
+
+
+def _ensure_goal(session: Session) -> GoalManager:
+    """没有就建一个 GoalManager 并接上工具；已经有就只重新 bind 一次。
+
+    单独调 repl 的测试不会走 main() 的装配，所以这里兜底。bind 是幂等的。
+    """
+    if session.goal is None:
+        session.goal = GoalManager(session.plan)
+    bind_goal(
+        session.goal,
+        goal_context.render_get_result,
+        goal_context.render_update_result,
+    )
+    return session.goal
+
+
+def _goal_command(line: str, runner: GoalRunner) -> None:
+    """/goal 一族命令。只打印结果，状态机全在 GoalRunner 和 GoalManager。"""
+    body = line[len("/goal"):].strip()
+    if not body or body == "status":
+        _line(runner.format_goal())
+        _line()
+        return
+
+    command, _, argument = body.partition(" ")
+    command = command.strip()
+    argument = argument.strip()
+
+    if command == "pause":
+        if not runner.goal.has_goal:
+            _line("（当前没有 Goal。用 /goal <描述> 创建一个）")
+        elif not runner.busy:
+            _line("（Goal 现在没有在执行，/goal 查看状态）")
+        else:
+            reason = argument or "用户请求暂停。"
+            runner.pause(reason, wait=True)
+            if runner.goal.status == "completed":
+                _line("● Goal 已经完成，保持完成状态。")
+            else:
+                stop_reason = (runner.goal.snapshot() or {}).get("stop_reason", "")
+                _line(f"● Goal 已暂停：{stop_reason or reason}")
+        _line()
+        return
+
+    if command == "resume":
+        if argument:
+            _line("用法：/goal resume（不接受其它参数）")
+        elif runner.busy:
+            _line("✗ 上一次执行还没完全退出：等它停下来再恢复。", sys.stderr)
+        elif not runner.goal.has_goal:
+            _line("✗ 没有 Goal：先 /goal <描述> 创建一个。", sys.stderr)
+        else:
+            status = runner.goal.status
+            if status == "completed":
+                _line("✗ 这个 Goal 已经完成：/goal clear 之后才能开始新的。", sys.stderr)
+            elif status == "active":
+                _line("（这个 Goal 正在执行，不需要恢复）")
+            else:
+                _line("● Goal 已恢复，继续执行。")
+                try:
+                    runner.resume()
+                except GoalError as error:
+                    _line(f"✗ {error}", sys.stderr)
+        _line()
+        return
+
+    if command == "clear":
+        if argument:
+            _line("用法：/goal clear（不接受其它参数）")
+        elif not runner.goal.has_goal:
+            _line("（当前没有 Goal）")
+        else:
+            runner.clear(reason="Goal 已清除。", wait=True)
+            _line("● Goal 已清除；计划和工作区改动保留。")
+        _line()
+        return
+
+    if command == "status":
+        _line("用法：/goal status（不接受其它参数）")
+        _line()
+        return
+
+    if command in {"update", "edit", "add", "limit"}:
+        _line("（第一版不支持修改目标原文：/goal clear 之后重新创建）")
+        _line()
+        return
+
+    # 其余都当作新的目标描述：已有 Goal 时 GoalRunner 会先清除它。
+    if runner.busy:
+        _line("✗ 当前还有执行没结束：先 /goal pause，等它完全停下再创建新的。", sys.stderr)
+        _line()
+        return
+    _line(f"● Goal 已创建：{body}")
+    _line("（先 update_plan 再设完成标准；/goal pause 暂停，/goal 看状态）")
+    try:
+        runner.start(body)
+    except GoalError as error:
+        _line(f"✗ {error}", sys.stderr)
+    _line()
 
 
 def repl(
@@ -1110,122 +1423,248 @@ def repl(
     历史只往下追加；system 每轮按当时的规则和 Skill 目录重新组装，快照没变时
     前面几轮的请求开头逐字相同，服务端的前缀缓存才可能接着用（不承诺命中）。
 
-    计划跟这一场会话绑在一起：/new 换新对话时一起清空；
-    界面要显示进度就读 plan 的快照，不要去聊天记录里找。
+    计划和 Goal 都跟这一场会话绑在一起：/new 换新对话时一起清空；
+    界面要显示进度就读 PlanManager / GoalRunner 的快照，不要去聊天记录里找。
     子 agent 也属于这一场会话：/new 前先把它们关干净，再清记录。
+
+    交互终端里任务和 Goal 都在工作线程跑，输入线程继续读终端，所以执行期间还能
+    /goal pause。非交互终端没有第二个线程可协调，任务同步跑完再读下一行；Goal
+    的自动续跑也在当前线程里，暂停只能在两轮之间通过外部方法触发。
 
     history 不为空表示这是 --resume 进来的：先显示恢复出来的对话和中断提示，
     再把恢复标记写回文件，然后等用户输入。恢复本身不发请求、不执行工具。
     """
+    global _CURRENT_TERMINAL
+
     if messages is None:
         messages = []
 
-    _print_header(session)
-    if history is not None:
-        _print_history(history, session.record.path if session.record is not None else None)
-        for warning in history.warnings:
-            _line(warning, sys.stderr)
-        _persist_recovery(session.record, history)
-        _line()
-    _line("输入任务回车发送；/help 看命令，/exit 退出。")
-    _line()
+    goal = _ensure_goal(session)
+    terminal = session.terminal or Terminal()
+    session.terminal = terminal
+    previous_terminal = _CURRENT_TERMINAL
+    _CURRENT_TERMINAL = terminal
 
-    while True:
-        try:
-            line = input(_prompt()).strip()
-        except EOFError:
-            _line()
-            return 0
-        except KeyboardInterrupt:
+    def emit(text: str, error: bool = False) -> None:
+        _line(text, sys.stderr if error else None)
+
+    runner: GoalRunner | None = None
+
+    def sync_footer() -> None:
+        # 常驻栏只在交互终端绘制；纯文本模式通过 /goal 查看完整状态。
+        if runner is not None and terminal.interactive and goal_bar_enabled():
+            terminal.set_footer(runner.footer_lines(terminal.columns))
+        else:
+            terminal.set_footer([])
+
+    def sync_prompt() -> None:
+        base = _prompt()
+        busy = runner is not None and runner.busy
+        terminal.set_prompt(f"执行中 {base}" if busy else base)
+
+    def sync_ui() -> None:
+        sync_footer()
+        sync_prompt()
+
+    def on_interrupt() -> None:
+        if runner is not None and runner.busy:
+            runner.interrupt()
+        else:
             _line("（想退出打 /exit，或按 Ctrl-D）")
-            continue
 
-        if not line:
-            continue
-        if line in {"/exit", "/quit"}:
-            return 0
-        if line == "/help":
-            _line("  /help       这条帮助")
-            _line("  /plan       看当前计划（只读）")
-            _line("  /memory     看项目记忆目录：条数、来源、整理进度（只读）")
-            _line("  /context    看上下文占用：窗口、已用、锚点、估算系数")
-            _line("  /compact    立刻压缩一次上下文（快照写进会话文件）")
-            _line("  /sessions   列出当前工作目录下的会话（ID、时间、第一个问题）")
-            _line("  /resume ID  恢复一条会话：显示历史，接着往下聊")
-            _line("  /new        开一段新会话（历史和计划清空，旧记录保留）")
-            _line("  /exit       退出（Ctrl-D 也行）")
-            _line(f"  其它输入都当任务发给模型；每轮最多 {MAX_STEPS} 次模型请求，用满后再要一次收尾。")
-            _line(f"  子 agent 由模型自己用 spawn_agent 派，只读，最多 {MAX_CONCURRENT} 个同时跑。")
-            _line("  本地 Skill 放在 .carrycode/skills/<名字>/SKILL.md，模型用 load_skill 按需读正文。")
-            _line("  项目规则读 CaAgent.md（全局、项目根、子目录）；项目记忆存在 ~/.carrycode/memory/ 下。")
-            _line(
-                "  用户明确说「记住」时模型用 memory 工具当场写入；普通对话按 "
-                f"{EXTRACT_TRIGGER_TURNS} 轮或 {EXTRACT_TRIGGER_TOKENS:,} token 的门槛批量提取。"
-            )
-            _line("  每一轮都会写进会话文件；退出时会打印恢复用的 ID。")
+    try:
+        _print_header(session)
+        if history is not None:
+            _print_history(history, session.record.path if session.record is not None else None)
+            for warning in history.warnings:
+                _line(warning, sys.stderr)
+            _persist_recovery(session.record, history)
             _line()
-            continue
-        if line == "/plan":
-            _line(format_plan(session.plan.snapshot()))
-            _line()
-            continue
-        if line == "/memory":
-            if session.memory is None:
-                _line("（这一场会话没有装配项目记忆）")
-            else:
-                for item in session.memory.describe():
-                    _line(item)
-            _line()
-            continue
-        if line == "/context":
-            _show_context(session, messages)
-            continue
-        if line == "/compact":
-            _compact_now(session, messages)
-            _line()
-            continue
-        if line == "/sessions":
-            _print_sessions(session)
-            continue
-        if line == "/resume" or line.startswith("/resume "):
-            parts = line.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                _line("用法：/resume <会话 ID>（先用 /sessions 看有哪些）")
+        _line("输入任务回车发送；/help 看命令，/exit 退出。")
+        if not terminal.interactive and sys.stdin.isatty() and sys.stdout.isatty():
+            _line("（当前使用纯文本界面；设置 CARRYCODE_TUI=1 可启用交互界面）")
+        _line()
+
+        # 先把终端定下来（_prepare 失败会退回纯文本），再决定 GoalRunner 用不用
+        # 后台线程：后台模式必须和真正的交互终端配套，否则普通输入会和执行抢着读。
+        terminal.set_prompt(_prompt())
+        terminal.start()
+        runner = GoalRunner(
+            session=session,
+            messages=messages,
+            goal=goal,
+            run_turn=run_turn,
+            emit=emit,
+            on_change=sync_ui,
+            background=terminal.interactive,
+        )
+        terminal.on_interrupt = on_interrupt
+        assert runner is not None  # 上面刚建好；这里只是让静态检查知道循环里它不为空
+        sync_ui()
+
+        while True:
+            sync_prompt()
+            try:
+                line = terminal.read_line().strip()
+            except EOFError:
+                _line()
+                return 0
+            except KeyboardInterrupt:
+                # 没关掉 processed input 的终端会把 Ctrl-C 变成这里的中断；
+                # 交互终端通常由输入线程接管，这一条只是兜底。
+                on_interrupt()
+                continue
+
+            if not line:
+                continue
+            if line in {"/exit", "/quit"}:
+                runner.shutdown()
+                return 0
+            if line == "/help":
+                _line("  /help       这条帮助")
+                _line("  /plan       看当前计划（只读）")
+                _line("  /goal       看当前 Goal：状态、完成标准、计划（只读）")
+                _line("  /goal <描述> 创建并启动一个跨回合目标")
+                _line("  /goal pause  暂停 Goal（正在跑的回合会到安全边界停下）")
+                _line("  /goal resume 恢复已暂停或被阻塞的 Goal")
+                _line("  /goal clear  清除 Goal；计划和工作区改动保留")
+                _line("  /memory     看项目记忆目录：条数、来源、整理进度（只读）")
+                _line("  /context    看上下文占用：窗口、已用、锚点、估算系数")
+                _line("  /compact    立刻压缩一次上下文（快照写进会话文件）")
+                _line("  /sessions   列出当前工作目录下的会话（ID、时间、第一个问题）")
+                _line("  /resume ID  恢复一条会话：显示历史，接着往下聊")
+                _line("  /new        开一段新会话（历史和计划清空，旧记录保留）")
+                _line("  /exit       退出（Ctrl-D 也行）")
+                _line(
+                    f"  其它输入都当任务发给模型；每轮最多 {MAX_STEPS} 次模型请求。"
+                    "普通回合用满后补一次收尾，Goal 回合直接续跑下一轮。"
+                )
+                _line(f"  子 agent 由模型自己用 spawn_agent 派，只读，最多 {MAX_CONCURRENT} 个同时跑。")
+                _line("  本地 Skill 放在 .carrycode/skills/<名字>/SKILL.md，模型用 load_skill 按需读正文。")
+                _line("  项目规则读 CaAgent.md（全局、项目根、子目录）；项目记忆存在 ~/.carrycode/memory/ 下。")
+                _line(
+                    "  用户明确说「记住」时模型用 memory 工具当场写入；普通对话按 "
+                    f"{EXTRACT_TRIGGER_TURNS} 轮或 {EXTRACT_TRIGGER_TOKENS:,} token 的门槛批量提取。"
+                )
+                if goal_bar_enabled():
+                    _line("  Goal 在对话里一直有效：底部常驻栏显示目标、状态和计划进度；/goal 看完整状态。")
+                else:
+                    _line("  Goal 在对话里一直有效：/goal 看完整状态；CARRYCODE_GOAL_BAR=1 可打开常驻栏。")
+                _line("  交互界面默认启用；CARRYCODE_PLAIN_UI=1 可切换到纯文本。")
+                _line("  每一轮都会写进会话文件；退出时会打印恢复用的 ID。")
+                _line()
+                sync_ui()
+                continue
+
+            if line == "/goal" or line.startswith("/goal "):
+                _goal_command(line, runner)
+                sync_ui()
+                continue
+
+            # 会话切换可以先把执行停下来；其它命令在忙的时候拒绝，
+            # 免得读一份还在变的历史，或者把两个回合叠在一起。
+            resume_id = line[len("/resume"):].strip() if line.startswith("/resume ") else ""
+            switching = line == "/new" or bool(resume_id)
+            if switching:
+                if runner.busy:
+                    runner.pause("切换会话前先停止当前执行。", wait=True)
+            elif runner.busy:
+                hint = (
+                    "或用 /goal pause 暂停"
+                    if runner.goal.has_goal
+                    else "或按 Ctrl-C 中断"
+                )
+                _line(
+                    f"（正在执行：等这一轮结束，{hint}；"
+                    "/new、/resume <id>、/exit 会先停止当前执行）",
+                    sys.stderr,
+                )
+                continue
+
+            if line == "/plan":
+                _line(format_plan(session.plan.snapshot()))
+                _line()
+                sync_ui()
+                continue
+            if line == "/memory":
+                if session.memory is None:
+                    _line("（这一场会话没有装配项目记忆）")
+                else:
+                    for item in session.memory.describe():
+                        _line(item)
+                _line()
+                sync_ui()
+                continue
+            if line == "/context":
+                _show_context(session, messages)
+                continue
+            if line == "/compact":
+                _compact_now(session, messages)
                 _line()
                 continue
-            _resume_into(session, messages, parts[1].strip())
-            continue
-        if line == "/new":
-            started, problem = _start_new_session(session)
-            session.subagents.reset()
-            messages.clear()
-            session.plan.reset()
-            session.memory_context.reset()  # 注入集合清空；项目记忆本身不动
-            session.restored_conversation = False
-            if started and session.record is not None:
-                _line(
-                    f"（已开新会话 {session.record.id}：历史和计划都已清空，"
-                    "还在跑的子 agent 也关掉了；旧会话的记录还在，接着输入任务）"
-                )
-            else:
-                _line(
-                    "（历史和计划已清空，还在跑的子 agent 也关掉了；"
-                    f"但新会话没建起来（{problem}），这次的对话不会保存）"
-                )
-            _line()
-            continue
+            if line == "/sessions":
+                _print_sessions(session)
+                continue
+            if line == "/resume" or line.startswith("/resume "):
+                parts = line.split(maxsplit=1)
+                if len(parts) < 2 or not parts[1].strip():
+                    _line("用法：/resume <会话 ID>（先用 /sessions 看有哪些）")
+                    _line()
+                    continue
+                if _resume_into(session, messages, parts[1].strip()):
+                    # 只有真的换成另一条会话才清 Goal；恢复失败保留当前目标和会话。
+                    runner.clear(reason="恢复其它会话，Goal 已清除。")
+                sync_ui()
+                continue
+            if line == "/new":
+                runner.clear(reason="新会话开始，Goal 已清除。")
+                started, problem = _start_new_session(session)
+                session.subagents.reset()
+                messages.clear()
+                session.plan.reset()
+                session.memory_context.reset()  # 注入集合清空；项目记忆本身不动
+                session.restored_conversation = False
+                session.context_anchor = None
+                if started and session.record is not None:
+                    _line(
+                        f"（已开新会话 {session.record.id}：历史、计划和 Goal 都已清空，"
+                        "还在跑的子 agent 也关掉了；旧会话的记录还在，接着输入任务）"
+                    )
+                else:
+                    _line(
+                        "（历史、计划和 Goal 已清空，还在跑的子 agent 也关掉了；"
+                        f"但新会话没建起来（{problem}），这次的对话不会保存）"
+                    )
+                _line()
+                sync_ui()
+                continue
 
+            try:
+                runner.submit(line)
+            except KeyboardInterrupt:
+                _line(
+                    "（已中断这一轮；已经执行的部分留在会话里，"
+                    "接着输入会带上它们，退出后也能恢复）",
+                    sys.stderr,
+                )
+            except GoalError as error:
+                _line(f"✗ {error}", sys.stderr)
+            except RuntimeError as error:
+                _line(f"✗ {error}", sys.stderr)
+            if not terminal.interactive:
+                _line()
+            sync_ui()
+    finally:
         try:
-            run_turn(messages, line, session)
-        except KeyboardInterrupt:
-            _line(
-                "（已中断这一轮；已经执行的部分留在会话里，"
-                "接着输入会带上它们，退出后也能恢复）",
-                sys.stderr,
-            )
-        except RuntimeError as error:
-            _line(f"✗ {error}", sys.stderr)
-        _line()
+            if runner is not None:
+                runner.shutdown()
+        finally:
+            if runner is not None:
+                runner.dispose()
+            terminal.stop()
+            terminal.on_interrupt = None
+            session.terminal = None
+            _CURRENT_TERMINAL = previous_terminal
 
 
 # ---------------------------------------------------------------------------
@@ -1236,7 +1675,7 @@ def repl(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="carrycode",
-        description="CarryCode - 最小 agent loop：13 个工具，带对话框",
+        description="CarryCode - 最小 agent loop：普通回合 13 个工具，Goal 回合多 2 个，带对话框",
     )
     parser.add_argument("prompt", nargs="*", help="要交给模型的任务；不写就进对话框")
     parser.add_argument("--version", action="store_true", help="打印版本")
@@ -1291,7 +1730,8 @@ def main(argv: list[str] | None = None) -> int:
 
     permissions = Permissions(
         mode=mode,
-        asker=_ask_permission,
+        # asker 要拿到 Session（审批要读当前 Cancel 事件），Session 装配完再挂上。
+        asker=None,
         workspace=Path.cwd(),
         allow_outside=args.allow_outside,
         read_roots=skills.roots,
@@ -1302,6 +1742,9 @@ def main(argv: list[str] | None = None) -> int:
     # 恢复会话时也只恢复 messages，计划从空清单重新开始（产品文档 S2 的决定）。
     plan = PlanManager()
     update_plan.bind(plan, plan_context.render_result)
+    # 目标也只活在内存里。模型通过两个 Goal 工具改状态，界面通过订阅刷新常驻栏。
+    goal = GoalManager(plan)
+    bind_goal(goal, goal_context.render_get_result, goal_context.render_update_result)
 
     # 固定规则：项目根在构造时算一次。每轮开头 refresh，内容变了才在终端说一声。
     rules = RuleManager(workspace=Path.cwd(), emit=_line)
@@ -1333,8 +1776,11 @@ def main(argv: list[str] | None = None) -> int:
         stats=stats,
         rules=rules,
         memory=memory,
+        goal=goal,
         store=store,
     )
+    # 审批等待要看这一轮有没有收到停止信号：Cancel 事件在 run_turn 里挂到 session 上。
+    permissions.asker = lambda request: _ask_permission(session, request)
     memory.bind_request(_memory_request(session))
     # memory 工具只给主 agent：worker 的白名单里没有它，写记忆始终由主 agent 做。
     memory_tool.bind(_memory_tool_handler(session))
@@ -1396,6 +1842,8 @@ def main(argv: list[str] | None = None) -> int:
         if session.record is not None:
             session.record.close()  # 正常退出释放写锁；进程被杀时由操作系统释放
         _shutdown(session)
+        if session.goal is not None:
+            session.goal.dispose()
         hooks.emit(SESSION_END, stats=stats)
 
 

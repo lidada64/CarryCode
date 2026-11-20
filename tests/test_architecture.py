@@ -11,7 +11,12 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from carrycode.tools import TOOL_SCHEMAS, TOOLS
+from carrycode.tools import (
+    GOAL_TOOL_NAMES,
+    GOAL_TOOL_SCHEMAS,
+    TOOL_SCHEMAS,
+    TOOLS,
+)
 from carrycode.tools.tool import RISK_LEVELS
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "carrycode" / "tools"
@@ -32,6 +37,8 @@ EXPECTED_ORDER = [
     "close_agent",
     "load_skill",
     "memory",
+    "get_goal",
+    "update_goal",
 ]
 
 # 安全账本：每个工具说自己多危险、哪些入参受工作区约束。
@@ -56,14 +63,24 @@ EXPECTED_LEDGER = {
     # 记忆存在用户目录的本项目存储里，写的是程序自己的记录，不是工作区文件：
     # 和会话日志一样不该弹审批，字段校验和来源核对都在 memory.py 里做
     "memory": ("read", ()),
+    # 两个 Goal 工具只改内存里的目标状态：不碰文件、不执行命令，也不该弹审批
+    "get_goal": ("read", ()),
+    "update_goal": ("read", ()),
 }
 
-# 这四个文件是册子、公共件和命令知识，不是具体工具，不要求写 RISK
-NOT_TOOLS = {"__init__.py", "agents.py", "base.py", "tool.py", "commands.py"}
+# 这几个文件是册子、公共件和命令知识，不是具体工具，不要求写 RISK
+NOT_TOOLS = {
+    "__init__.py",
+    "agents.py",
+    "base.py",
+    "tool.py",
+    "commands.py",
+    "goal_bind.py",
+}
 
 # 只有明确不需要参数的工具可以交一份空参数表；别的工具漏写参数表，
 # 模型就永远不知道该传什么。这张名单要有人盯着，不能顺手加。
-NO_ARG_TOOLS = {"list_agents"}
+NO_ARG_TOOLS = {"list_agents", "get_goal"}
 
 # 工具层往上指的两写法：相对导入超过一层（from ..），或者直接 import 包本身
 UPWARD_IMPORTS = ("from ..", "import carrycode")
@@ -82,7 +99,27 @@ class ToolsLayeringTest(unittest.TestCase):
         self.assertNotIn("import carrycode", source, "base.py 不该 import 项目里的东西")
 
     def test_tool_order_is_fixed(self):
-        self.assertEqual([spec["name"] for spec in TOOL_SCHEMAS], EXPECTED_ORDER)
+        self.assertEqual(list(TOOLS), EXPECTED_ORDER)
+        self.assertEqual(
+            [spec["name"] for spec in GOAL_TOOL_SCHEMAS], EXPECTED_ORDER
+        )
+
+    def test_goal_tools_are_hidden_from_the_normal_schema(self):
+        """普通回合的请求里根本没有 Goal 工具；Goal 回合才发完整清单。"""
+        normal = [spec["name"] for spec in TOOL_SCHEMAS]
+        self.assertEqual(normal, [name for name in EXPECTED_ORDER if name not in GOAL_TOOL_NAMES])
+        self.assertFalse(set(normal) & set(GOAL_TOOL_NAMES))
+        self.assertEqual(
+            [spec["name"] for spec in GOAL_TOOL_SCHEMAS],
+            EXPECTED_ORDER,
+            "完整清单还是同一个顺序，Goal 工具追加在末尾",
+        )
+
+    def test_goal_tools_are_marked_and_hidden(self):
+        marked = {name for name, spec in TOOLS.items() if spec.get("goal_only")}
+        self.assertEqual(marked, set(GOAL_TOOL_NAMES), "只有两个 Goal 工具标 goal_only")
+        normal = [spec["name"] for spec in TOOL_SCHEMAS]
+        self.assertFalse(marked & set(normal), "普通清单里不能出现 Goal 工具")
 
     def test_every_tool_has_description_and_schema(self):
         for spec in TOOL_SCHEMAS:

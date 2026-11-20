@@ -40,3 +40,6 @@ Thumbs.db
 
 # 真实 API 测试输出（可能包含对话内容）
 .live-eval/
+
+# 本地规则文件（CarryCode 会读，但不进仓库）
+/CaAgent.md

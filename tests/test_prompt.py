@@ -34,8 +34,25 @@ class MainPromptTest(unittest.TestCase):
         self.assertEqual(self.make().names(), prompt.MAIN_SECTIONS)
         self.assertEqual(
             prompt.MAIN_SECTIONS,
-            ("identity", "work_rules", "environment", "project_rules", "skill_catalog"),
+            (
+                "identity",
+                "work_rules",
+                "goal_rules",
+                "environment",
+                "project_rules",
+                "skill_catalog",
+            ),
         )
+
+    def test_goal_rules_only_appear_in_goal_turns(self):
+        normal = self.make().render()
+        self.assertNotIn("当前在 Goal 回合", normal)
+        goal = self.make(goal_text=prompt.goal_rules()).render()
+        self.assertIn("当前在 Goal 回合", goal)
+        self.assertIn("普通 final 只结束这一轮", goal)
+        self.assertIn(plan_context.SNAPSHOT_MARKER, goal)
+        # 三份快照各自稳定，不随组装次数变化
+        self.assertEqual(goal, self.make(goal_text=prompt.goal_rules()).render())
 
     def test_identity_comes_first(self):
         text = self.make().render()

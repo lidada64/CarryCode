@@ -1,0 +1,639 @@
+"""终端界面：常驻 Goal 栏、输入线程、审批问答、状态行。
+
+为什么需要这一层：Goal 执行在工作线程里，用户要在执行期间还能输入 `/goal pause`。
+所以终端只能由一个输入线程读，其他线程只往输出里写。这里把两件事放在一起：
+
+    输出   所有文本先擦掉底部的界面（状态行 + Goal 栏 + 输入行），写完再画回去。
+           于是一个线程在输出时，另一个线程画的 Goal 栏不会和它叠在一起。
+    输入   唯一的读字符线程负责回显、退格、回车；回车之后按当前状态分发：
+           有等待中的审批就交给它，否则作为一行命令交给主循环。
+
+非交互终端（管道、测试、老控制台）退回纯文本：没有光标移动，也没有常驻栏；
+Goal 栏在每次 `read_line` 之前作为普通文字打印一次，`ask` 直接用内置的 input()。
+交互与否只看 stdout/stdin 是不是 TTY，以及能不能打开 ANSI 光标控制；
+`CARRYCODE_PLAIN_UI=1` 可以强制走纯文本。
+
+线程边界：
+    read_line() 只在主循环线程调用；ask() 在工作线程（审批）里调用；write_*
+    可以从任何线程调用，内部一把可重入锁。输入线程只碰缓冲区和队列，不执行
+    命令本身——命令仍然由主循环处理，状态机不会在输入线程里改。
+"""
+
+from __future__ import annotations
+
+import codecs
+import os
+import queue
+import shutil
+import sys
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
+from typing import Any, Callable, Iterable, Iterator, TextIO
+
+# 控制字符
+_ENTER = ("\r", "\n")
+_BACKSPACE = ("\x08", "\x7f")
+_INTERRUPT = "\x03"
+_EOF_CHARS = ("\x04", "\x1a")
+_ESCAPE = "\x1b"
+
+# 队列里的结束标记；read_line 见到它就抛 EOFError，和内置 input() 的行为一致。
+_EOF = object()
+
+# 老控制台不一定支持 ANSI；这个环境变量强制退回纯文本。
+PLAIN_ENV = "CARRYCODE_PLAIN_UI"
+
+# 自定义交互终端：默认关闭。它会逐键读取控制台（msvcrt.getwch），
+# 中文输入法的组词过程会被绕过，退格后容易留下残影。
+# 设 CARRYCODE_TUI=1 重新打开；纯文本模式走原生 input()，中文由控制台自己处理。
+TUI_ENV = "CARRYCODE_TUI"
+TUI_DEFAULT = False
+
+# 常驻 Goal 栏：暂时默认关闭，代码保留。
+# 设 CARRYCODE_GOAL_BAR=1 可以重新显示（需要自定义终端）。
+GOAL_BAR_ENV = "CARRYCODE_GOAL_BAR"
+GOAL_BAR_DEFAULT = False
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def tui_enabled() -> bool:
+    return _env_flag(TUI_ENV, TUI_DEFAULT)
+
+
+def goal_bar_enabled() -> bool:
+    return _env_flag(GOAL_BAR_ENV, GOAL_BAR_DEFAULT)
+
+
+class Terminal:
+    """一场会话的终端。interactive 为假时只剩写行和 input()。"""
+
+    def __init__(
+        self,
+        *,
+        stream: TextIO | None = None,
+        error_stream: TextIO | None = None,
+        input_fn: Callable[[str], str] | None = None,
+        interactive: bool | None = None,
+        char_source: Iterable[str] | None = None,
+        width: int | None = None,
+    ) -> None:
+        self.stream = stream or sys.stdout
+        self.error_stream = error_stream or sys.stderr
+        self._input = input_fn or input
+        self._char_source = char_source
+        self._width = width
+        self._auto = interactive is None
+        self._interactive = _looks_interactive(stream, sys.stdin) if interactive is None else bool(interactive)
+        self._lock = threading.RLock()
+        self._started = False
+        self._chrome_height = 0
+        self._footer: list[str] = []
+        self._statuses: list[str] = []
+        # 缺省用 ASCII：GBK 控制台放不下 ›，入口会用 _prompt() 换成能编码的那个。
+        self._prompt = "> "
+        self._answer_prompt = ""
+        self._buffer = ""
+        self._escape = 0
+        self._escape_seq = ""
+        self._pending: _PendingAnswer | None = None
+        self._commands: queue.Queue[Any] = queue.Queue()
+        self._stop = threading.Event()
+        self._reader: threading.Thread | None = None
+        self._restore: Callable[[], None] | None = None
+        # 输入线程收到 Ctrl-C 时喊一声；由 REPL 接上 runner.interrupt。
+        self.on_interrupt: Callable[[], None] | None = None
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+
+    @property
+    def interactive(self) -> bool:
+        return self._interactive
+
+    @property
+    def columns(self) -> int:
+        return self._width or shutil.get_terminal_size((80, 24)).columns
+
+    def start(self) -> None:
+        """画出界面并启动唯一的输入线程。非交互终端只记一下状态。"""
+        if self._started:
+            return
+        if self._interactive:
+            if not self._prepare():
+                # 开不了 ANSI 光标控制就退回纯文本，不能画出一个叠字的界面。
+                self._interactive = False
+        self._started = True
+        if not self._interactive:
+            return
+        with self._lock:
+            self._draw()
+        self._reader = threading.Thread(
+            target=self._read_loop, name="carrycode-input", daemon=True
+        )
+        self._reader.start()
+
+    def stop(self) -> None:
+        """停输入线程、擦掉常驻栏，恢复终端模式。"""
+        if not self._started:
+            return
+        self._stop.set()
+        reader = self._reader
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(1.0)
+        with self._lock:
+            self._started = False
+            if self._interactive:
+                self._erase()
+                self.stream.write("\n")
+                self.stream.flush()
+        if self._restore is not None:
+            try:
+                self._restore()
+            except Exception:
+                pass
+            self._restore = None
+
+    # ------------------------------------------------------------------
+    # 输出：所有文字都经过这里，写完把底部界面画回去
+    # ------------------------------------------------------------------
+
+    def write_line(self, text: str = "") -> None:
+        self._output(str(text) + "\n")
+
+    def write_error(self, text: str = "") -> None:
+        """写一行到错误流（非交互模式用）。同样加锁，别和 stdout 交错。"""
+        with self._lock:
+            self.error_stream.write(str(text) + "\n")
+            self.error_stream.flush()
+
+    def write_block(self, text: str) -> None:
+        """写一整段；保证以换行结尾，下一行不会被常驻栏压住。"""
+        if not text:
+            return
+        body = str(text)
+        if not body.endswith("\n"):
+            body += "\n"
+        self._output(body)
+
+    def render(self, callback: Callable[[], None]) -> None:
+        """渲染一段 markdown：先让出底部界面，渲染完再画回去。
+
+        渲染目标仍然是 sys.stdout（rich 要按真实终端算宽度），所以这里不把输出
+        转成字符串，只负责把常驻栏挪开再放回来。
+        """
+        if not (self._interactive and self._started):
+            callback()
+            return
+        with self._lock:
+            self._erase()
+            try:
+                callback()
+                self.stream.flush()
+            finally:
+                self._draw()
+
+    def _output(self, text: str) -> None:
+        with self._lock:
+            if not (self._interactive and self._started):
+                self.stream.write(text)
+                self.stream.flush()
+                return
+            self._erase()
+            self.stream.write(text)
+            self.stream.flush()
+            self._draw()
+
+    # ------------------------------------------------------------------
+    # 常驻界面：状态行、Goal 栏、输入行
+    # ------------------------------------------------------------------
+
+    def set_footer(self, lines: Iterable[str]) -> None:
+        """设置常驻 Goal 栏。空列表表示没有 Goal，整块消失。"""
+        with self._lock:
+            self._footer = [str(line) for line in lines if str(line).strip()]
+            if self._interactive and self._started:
+                self._erase()
+                self._draw()
+
+    def set_prompt(self, prompt: str) -> None:
+        with self._lock:
+            self._prompt = str(prompt)
+            if self._interactive and self._started:
+                self._erase()
+                self._draw()
+
+    @contextmanager
+    def status(self, label: str) -> Iterator[None]:
+        """显示“正在等什么”。可以嵌套，退出时恢复上一层。"""
+        if not self._interactive:
+            yield
+            return
+        with self._lock:
+            self._statuses.append(str(label))
+            if self._started:
+                self._erase()
+                self._draw()
+        try:
+            yield
+        finally:
+            with self._lock:
+                if self._statuses:
+                    self._statuses.pop()
+                if self._started:
+                    self._erase()
+                    self._draw()
+
+    def _chrome_lines(self) -> list[str]:
+        # 留一列不放字符：正好写满最后一行时，有的终端会先把光标折到下一行，
+        # 再收到 \n，常驻栏的高度就算多了，擦不干净。
+        width = max(1, self.columns - 1)
+        lines: list[str] = []
+        if self._statuses:
+            lines.append(_clip(f"… {self._statuses[-1]} …", width))
+        lines.extend(_clip(line, width) for line in self._footer)
+        if self._started:
+            prompt = self._answer_prompt or self._prompt
+            lines.append(_clip(prompt + self._buffer, width))
+        return lines
+
+    def _erase(self) -> None:
+        if not self._chrome_height:
+            return
+        # 从输入行开始逐行往上擦，每一行都用“擦掉整行”。
+        # 比一次 \x1b[0J 更稳：某些控制台对 ED 0 的处理会留下上一帧的尾巴，
+        # 退格之后就会出现已经删掉的字符还挂在输入行里。
+        for index in range(self._chrome_height):
+            self.stream.write("\r\x1b[2K")
+            if index < self._chrome_height - 1:
+                self.stream.write("\x1b[1A")
+        self.stream.flush()
+        self._chrome_height = 0
+
+    def _draw(self) -> None:
+        if not self._interactive:
+            return
+        lines = self._chrome_lines()
+        if not lines:
+            self._chrome_height = 0
+            return
+        # 最后一行不加换行：光标留在输入行末尾，退格和后续输入才落在输入栏里。
+        # 每行末尾再发一次 EL（擦到行尾），把上一帧更长的尾巴清掉；这比只靠
+        # 前面的整行擦更稳，某些控制台在重画时会保留旧字符。
+        for line in lines[:-1]:
+            self.stream.write(line + "\x1b[K\n")
+        self.stream.write(lines[-1] + "\x1b[K")
+        self.stream.flush()
+        self._chrome_height = len(lines)
+
+    # ------------------------------------------------------------------
+    # 输入：主循环拿命令，审批拿回答，都从同一个读线程来
+    # ------------------------------------------------------------------
+
+    def read_line(self) -> str:
+        """等一行输入。非交互终端直接用 input()。"""
+        if not self._interactive:
+            # 没有光标控制时，Goal 栏只能在提示符上方打印一次；它不会随执行刷新。
+            for line in self._footer:
+                self.stream.write(line + "\n")
+            self.stream.flush()
+            return self._input(self._prompt)
+
+        item = self._commands.get()
+        if item is _EOF:
+            raise EOFError
+        return str(item)
+
+    def ask(
+        self,
+        lines: list[str],
+        options: tuple[str, ...],
+        *,
+        cancel: threading.Event | None = None,
+    ) -> str:
+        """问一个问题并等一行回答；cancel 置位时按拒绝返回 "n"。
+
+        只有交互模式会走到这里：问题块先写进上面的对话区，输入行换成 `[y/N]`。
+        非交互模式由调用方自己 print + input，因为那边不需要和常驻栏协调。
+        """
+        if not self._interactive:
+            raise RuntimeError("非交互终端不走 Terminal.ask")
+        if cancel is not None and cancel.is_set():
+            return "n"
+
+        pending = _PendingAnswer()
+        shown = "/".join("N" if option == "n" else option for option in options)
+        answer_prompt = f"[{shown}] "
+        with self._lock:
+            self._erase()
+            for line in lines:
+                self.stream.write(line + "\n")
+            self.stream.flush()
+            self._pending = pending
+            self._answer_prompt = answer_prompt
+            self._draw()
+
+        try:
+            while True:
+                try:
+                    return pending.queue.get(timeout=0.05)
+                except queue.Empty:
+                    if cancel is not None and cancel.is_set():
+                        try:
+                            return pending.queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        self._cancel_question(pending)
+                        return "n"
+        finally:
+            with self._lock:
+                if self._pending is pending:
+                    self._pending = None
+                    self._answer_prompt = ""
+                    if self._started:
+                        self._erase()
+                        self._draw()
+
+    def _cancel_question(self, pending: "_PendingAnswer") -> None:
+        with self._lock:
+            if self._pending is pending:
+                self._pending = None
+                self._answer_prompt = ""
+                self._erase()
+                self.stream.write("（已取消这次等待：按拒绝处理；恢复后会重新询问）\n")
+                self.stream.flush()
+                self._draw()
+
+    # ------------------------------------------------------------------
+    # 输入线程
+    # ------------------------------------------------------------------
+
+    def _read_loop(self) -> None:
+        try:
+            for char in self._characters():
+                if self._stop.is_set():
+                    return
+                self._handle(char)
+        except Exception as error:  # 输入坏了也要让主循环能收到 EOF 退出
+            self.write_line(f"（终端输入出错：{type(error).__name__}: {error}）")
+            self._commands.put(_EOF)
+
+    def _characters(self) -> Iterator[str]:
+        if self._char_source is not None:
+            for item in self._char_source:
+                if isinstance(item, str) and len(item) > 1:
+                    yield from item
+                else:
+                    yield str(item)
+            return
+        if os.name == "nt":
+            yield from self._windows_chars()
+        else:
+            yield from self._posix_chars()
+
+    def _windows_chars(self) -> Iterator[str]:
+        import msvcrt
+
+        while not self._stop.is_set():
+            if msvcrt.kbhit():
+                yield msvcrt.getwch()
+            else:
+                time.sleep(0.02)
+
+    def _posix_chars(self) -> Iterator[str]:
+        import select
+
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        descriptor = sys.stdin.fileno()
+        while not self._stop.is_set():
+            ready, _, _ = select.select([descriptor], [], [], 0.05)
+            if not ready:
+                continue
+            data = os.read(descriptor, 1)
+            if not data:
+                return
+            text = decoder.decode(data)
+            if text:
+                yield text
+
+    def _handle(self, char: str) -> None:
+        """输入线程里处理一个字符。只改缓冲区和队列，不执行命令。"""
+        if not isinstance(char, str) or not char:
+            return
+        callback: Callable[[], None] | None = None
+        with self._lock:
+            if self._escape:
+                # 方向键之类：Windows 的 getwch 会先给 \x00 / \xe0，再给一个扫描码；
+                # POSIX 是 ESC [ A 这种序列。整段丢掉，别让它变成输入内容。
+                if self._escape == 3:
+                    self._escape = 0
+                    return
+                if self._escape == 1:
+                    if char == "[":
+                        self._escape = 2
+                        self._escape_seq = "["
+                    elif char in _BACKSPACE:
+                        # 有的终端把退格发成 ESC + DEL；别把它当未知转义丢掉。
+                        self._escape = 0
+                        self._buffer = self._buffer[:-1]
+                        self._redraw_input()
+                    else:
+                        self._escape = 0
+                    return
+                # 正常的 CSI 序列：收到终止字符就结束。
+                self._escape_seq += char
+                if "@" <= char <= "~":
+                    sequence = self._escape_seq
+                    self._escape = 0
+                    self._escape_seq = ""
+                    if sequence == "[3~":
+                        # Delete：没有光标移动，按“删掉最后一个字符”处理。
+                        self._buffer = self._buffer[:-1]
+                        self._redraw_input()
+                elif len(self._escape_seq) > 8:
+                    self._escape = 0
+                    self._escape_seq = ""
+                return
+            if char in ("\x00", "\xe0"):
+                self._escape = 3
+                return
+            if char in _ENTER:
+                line = self._buffer
+                self._buffer = ""
+                pending = self._pending
+                prompt = self._answer_prompt or self._prompt
+                self._erase()
+                self.stream.write(prompt + line + "\n")
+                self.stream.flush()
+                if pending is not None:
+                    self._pending = None
+                    self._answer_prompt = ""
+                self._draw()
+                if pending is not None:
+                    pending.queue.put(line)
+                else:
+                    self._commands.put(line)
+                return
+            if char in _BACKSPACE:
+                self._buffer = self._buffer[:-1]
+                self._redraw_input()
+                return
+            if char == _INTERRUPT:
+                # Ctrl-C：丢掉正在输入的行，交给上层决定是暂停还是提示。
+                self._buffer = ""
+                callback = self.on_interrupt
+                self._redraw_input()
+            elif char in _EOF_CHARS:
+                self._commands.put(_EOF)
+                return
+            elif char == _ESCAPE:
+                self._escape = 1
+                return
+            elif char == "\t":
+                self._buffer += "    "
+                self._redraw_input()
+                return
+            elif ord(char) < 32:
+                return
+            else:
+                self._buffer += char
+                self._redraw_input()
+                return
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _redraw_input(self) -> None:
+        with self._lock:
+            if self._started:
+                self._erase()
+                self._draw()
+
+    # ------------------------------------------------------------------
+    # 准备终端：Windows 打开 VT 并关掉 Ctrl-C 的“进程中断”，POSIX 进 cbreak
+    # ------------------------------------------------------------------
+
+    def _prepare(self) -> bool:
+        if self._char_source is not None:
+            return True
+        if os.name == "nt":
+            return self._prepare_windows()
+        return self._prepare_posix()
+
+    def _prepare_windows(self) -> bool:
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            # HANDLE 是指针大小：不声明 restype 的话，64 位下可能被截成 int。
+            kernel32.GetStdHandle.restype = ctypes.c_void_p
+            out_handle = kernel32.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            if not kernel32.GetConsoleMode(out_handle, ctypes.byref(mode)):
+                return False
+            if not kernel32.SetConsoleMode(out_handle, mode.value | 0x0004):
+                return False
+
+            # 关掉 ENABLE_PROCESSED_INPUT：Ctrl-C 作为字符交给输入线程，
+            # 不再变成主线程的 KeyboardInterrupt；Ctrl-Z 也不会被吞成 EOF。
+            # 同时关掉行缓冲和回显：字符由输入线程自己塞进输入行，
+            # 让控制台再回显一遍会出现在光标下面，看起来像退格没生效。
+            in_handle = kernel32.GetStdHandle(-10)
+            in_mode = ctypes.c_uint32()
+            if not kernel32.GetConsoleMode(in_handle, ctypes.byref(in_mode)):
+                return False
+            original = in_mode.value
+            if not kernel32.SetConsoleMode(in_handle, original & ~(0x0001 | 0x0002 | 0x0004)):
+                # 改不了输入模式就退回纯文本：留着控制台自己的回显和行缓冲，
+                # 自定义输入行会和它抢同一块屏幕。
+                return False
+            self._restore = lambda: kernel32.SetConsoleMode(in_handle, original)
+            return True
+        except Exception:
+            return False
+
+    def _prepare_posix(self) -> bool:
+        try:
+            import termios
+            import tty
+
+            descriptor = sys.stdin.fileno()
+            original = termios.tcgetattr(descriptor)
+            tty.setcbreak(descriptor)
+            # cbreak 仍然保留 ISIG；关掉它，Ctrl-C 才会作为 0x03 交给输入线程。
+            settings = termios.tcgetattr(descriptor)
+            settings[3] &= ~termios.ISIG
+            termios.tcsetattr(descriptor, termios.TCSADRAIN, settings)
+
+            def restore() -> None:
+                termios.tcsetattr(descriptor, termios.TCSADRAIN, original)
+
+            self._restore = restore
+            return True
+        except Exception:
+            return False
+
+
+class _PendingAnswer:
+    """一次等待中的审批回答。输入线程把整行放进这个队列。"""
+
+    def __init__(self) -> None:
+        self.queue: queue.Queue[str] = queue.Queue(maxsize=1)
+
+
+# ---------------------------------------------------------------------------
+# 检测与截断
+# ---------------------------------------------------------------------------
+
+
+def _looks_interactive(stream: TextIO | None, stdin: Any) -> bool:
+    if os.environ.get(PLAIN_ENV, "").strip():
+        return False
+    if not tui_enabled():
+        return False
+    out = stream or sys.stdout
+    try:
+        if not out.isatty():
+            return False
+        if stdin is None or not stdin.isatty():
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _clip(text: str, width: int) -> str:
+    """按显示宽度截断，避免常驻栏换行把光标位置算错。"""
+    limit = max(1, int(width))
+    if _display_width(text) <= limit:
+        return text
+    budget = max(0, limit - 1)
+    result: list[str] = []
+    used = 0
+    for char in text:
+        step = _char_width(char)
+        if used + step > budget:
+            break
+        result.append(char)
+        used += step
+    return "".join(result) + "…"
+
+
+def _display_width(text: str) -> int:
+    return sum(_char_width(char) for char in text)
+
+
+def _char_width(char: str) -> int:
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import unittest
 
+from carrycode import goal_context, plan_context
 from carrycode.session_history import (
     NOT_STARTED,
     UNKNOWN,
@@ -169,6 +170,37 @@ class ConversationTest(unittest.TestCase):
             ],
         )
         self.assertNotIn(memory_text, json.dumps(history.conversation, ensure_ascii=False))
+
+    def test_conversation_excludes_goal_and_plan_snapshots_after_compact(self) -> None:
+        summary = "[上下文压缩] 摘要：前面在修登录"
+        goal_text = (
+            goal_context.SNAPSHOT_HEADER
+            + '{"id":"g1","description":"修好登录","status":"active"}'
+        )
+        plan_text = plan_context.render([{"id": "t1", "title": "读代码", "status": "pending"}])
+        snapshot = [
+            {"role": "user", "content": [text(summary), text(goal_text), text(plan_text)]},
+            {"role": "assistant", "content": [text("最近回答")]},
+        ]
+        records = log(
+            compact(1, snapshot),
+            end(1, "completed"),
+            user(2, "继续"),
+            assistant(2, text("接着做")),
+            end(2, "completed"),
+        )
+
+        history = rebuild(records)
+
+        self.assertEqual(
+            history.conversation,
+            [
+                {"role": "user", "content": [text(summary)]},
+                {"role": "assistant", "content": [text("最近回答")]},
+                {"role": "user", "content": [text("继续")]},
+                {"role": "assistant", "content": [text("接着做")]},
+            ],
+        )
 
     def test_conversation_of_an_unfinished_turn_keeps_the_user_text(self) -> None:
         records = log(user(1, "做一半"), assistant(1, tool_use("a", "glob", {"pattern": "*"})))

@@ -1,0 +1,356 @@
+"""Terminal：常驻 Goal 栏、唯一的输入线程、审批问答和纯文本兜底。"""
+
+from __future__ import annotations
+
+import io
+import os
+import queue
+import re
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from carrycode.terminal import (
+    GOAL_BAR_ENV,
+    PLAIN_ENV,
+    TUI_ENV,
+    Terminal,
+    goal_bar_enabled,
+    tui_enabled,
+)
+
+
+class CharFeed:
+    """喂字符给输入线程；None 结束。"""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue = queue.Queue()
+
+    def put(self, text: str) -> None:
+        for char in text:
+            self._queue.put(char)
+
+    def close(self) -> None:
+        self._queue.put(None)
+
+    def __iter__(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            yield item
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def visible(text: str) -> str:
+    return ANSI.sub("", text).replace("\r", "")
+
+
+class PlainTest(unittest.TestCase):
+    def test_the_custom_tui_is_off_by_default(self):
+        with patch.dict(os.environ, {TUI_ENV: ""}):
+            self.assertFalse(tui_enabled())
+            terminal = Terminal(stream=FakeTTY(), input_fn=lambda prompt: "x")
+        self.assertFalse(terminal.interactive)
+
+    def test_the_custom_tui_can_be_enabled_for_chrome(self):
+        with patch.dict(os.environ, {TUI_ENV: "1"}):
+            self.assertTrue(tui_enabled())
+            terminal = Terminal(stream=FakeTTY(), input_fn=lambda prompt: "x")
+        self.assertTrue(terminal.interactive)
+
+    def test_the_goal_bar_is_off_by_default(self):
+        with patch.dict(os.environ, {GOAL_BAR_ENV: ""}):
+            self.assertFalse(goal_bar_enabled())
+        with patch.dict(os.environ, {GOAL_BAR_ENV: "0"}):
+            self.assertFalse(goal_bar_enabled())
+
+    def test_the_goal_bar_can_be_enabled_by_env(self):
+        with patch.dict(os.environ, {GOAL_BAR_ENV: "1"}):
+            self.assertTrue(goal_bar_enabled())
+
+    def test_a_string_stream_is_not_interactive(self):
+        terminal = Terminal(stream=io.StringIO(), input_fn=lambda prompt: "x")
+        self.assertFalse(terminal.interactive)
+        self.assertEqual(terminal.read_line(), "x")
+
+    def test_the_env_var_forces_plain_even_on_a_tty(self):
+        with patch.dict(os.environ, {PLAIN_ENV: "1"}):
+            terminal = Terminal(stream=FakeTTY(), input_fn=lambda prompt: "x")
+        self.assertFalse(terminal.interactive)
+
+    def test_plain_output_and_footer_go_out_as_normal_text(self):
+        out = io.StringIO()
+        terminal = Terminal(stream=out, input_fn=lambda prompt: "任务", interactive=False)
+        terminal.set_footer(["◆ Goal · 执行中 · 0/1 完成 · 修好登录"])
+        terminal.write_line("hello")
+        line = terminal.read_line()
+
+        self.assertEqual(line, "任务")
+        self.assertIn("hello", out.getvalue())
+        self.assertIn("◆ Goal · 执行中", out.getvalue())
+        self.assertNotIn("\x1b[", out.getvalue(), "纯文本兜底不输出光标控制")
+
+    def test_render_runs_the_callback_in_plain_mode(self):
+        terminal = Terminal(stream=io.StringIO(), interactive=False)
+        calls: list[int] = []
+        terminal.render(lambda: calls.append(1))
+        self.assertEqual(calls, [1])
+
+
+class ChromeTest(unittest.TestCase):
+    def make(self, width: int = 40):
+        feed = CharFeed()
+        out = io.StringIO()
+        terminal = Terminal(
+            stream=out,
+            error_stream=io.StringIO(),
+            interactive=True,
+            char_source=feed,
+            width=width,
+        )
+        terminal.start()
+        return terminal, out, feed
+
+    def test_the_footer_stays_above_the_prompt_after_each_write(self):
+        terminal, out, feed = self.make()
+        terminal.set_footer(["◆ Goal · 执行中 · 0/2 完成 · 修好登录"])
+        terminal.write_line("hello")
+        feed.close()
+        terminal.stop()
+
+        text = out.getvalue()
+        self.assertIn("\x1b[", text, "交互模式用光标控制擦掉再画")
+        tail = visible(text)
+        self.assertLess(tail.index("hello"), tail.rindex("◆ Goal"))
+        self.assertLess(tail.rindex("◆ Goal"), tail.rindex("> "), "Goal 栏在输入行上方")
+
+    def test_the_cursor_stays_on_the_input_line(self):
+        terminal, out, feed = self.make()
+        terminal.set_footer(["◆ Goal · 执行中 · 修好登录"])
+        raw = out.getvalue()
+
+        self.assertFalse(raw.endswith("\n"), "输入行末尾不写换行，光标才停在输入栏里")
+        self.assertTrue(raw.endswith("> \x1b[K"), "画完再清一次行尾")
+        self.assertIn("◆ Goal · 执行中 · 修好登录\n> ", visible(raw))
+        feed.close()
+        terminal.stop()
+
+    def test_the_bar_can_be_removed(self):
+        terminal, out, feed = self.make()
+        terminal.set_footer(["◆ Goal · 已暂停 · 修好登录"])
+        terminal.set_footer([])
+        terminal.write_line("done")
+        feed.close()
+        terminal.stop()
+
+        tail = visible(out.getvalue())
+        self.assertLess(tail.rindex("◆ Goal"), tail.rindex("done"))
+
+    def test_each_chrome_line_is_cleared_before_redraw(self):
+        terminal, out, feed = self.make()
+        terminal.set_footer(["◆ Goal · 执行中 · 修好登录"])
+        terminal.write_line("x")
+        raw = out.getvalue()
+
+        self.assertIn("\r\x1b[2K", raw, "每一行都整行擦掉，避免退格留下残影")
+        self.assertIn("\x1b[K", raw, "画完再擦一次行尾")
+        self.assertNotIn("\x1b[0J", raw)
+        feed.close()
+        terminal.stop()
+
+    def test_a_long_footer_is_clipped_to_the_terminal_width(self):
+        terminal, out, feed = self.make(width=30)
+        terminal.set_footer(["◆ Goal · " + "很长的目标" * 10])
+        terminal.write_line("x")
+        feed.close()
+        terminal.stop()
+
+        rows = [row for row in visible(out.getvalue()).splitlines() if "◆ Goal" in row]
+        self.assertTrue(rows)
+        self.assertLessEqual(len(rows[-1]), 30)
+        self.assertTrue(rows[-1].endswith("…"))
+
+    def test_status_is_shown_and_then_removed(self):
+        terminal, out, feed = self.make()
+        with terminal.status("等待模型响应"):
+            terminal.write_line("during")
+            self.assertIn("… 等待模型响应 …", out.getvalue())
+        terminal.write_line("after")
+
+        # 状态退出后最后一次重画只剩输出和输入行；StringIO 不会真的执行 ANSI 擦除，
+        # 所以看最后一次擦除之后的原文，而不是把整段当屏幕。
+        tail = out.getvalue().rsplit("\x1b[2K", 1)[-1]
+        self.assertIn("after", tail)
+        self.assertNotIn("等待模型响应", tail)
+        self.assertEqual(terminal._statuses, [])  # noqa: SLF001
+        feed.close()
+        terminal.stop()
+
+    def test_nested_status_restores_the_outer_label(self):
+        terminal, out, feed = self.make()
+        with terminal.status("记忆筛选中"):
+            with terminal.status("等待模型响应"):
+                pass
+            terminal.write_line("back")
+        feed.close()
+        terminal.stop()
+
+        rows = [row for row in visible(out.getvalue()).splitlines() if row.startswith("…")]
+        self.assertTrue(rows)
+        self.assertIn("记忆筛选中", rows[-1])
+
+
+class InputTest(unittest.TestCase):
+    def make(self):
+        feed = CharFeed()
+        out = io.StringIO()
+        terminal = Terminal(
+            stream=out,
+            interactive=True,
+            char_source=feed,
+            width=80,
+        )
+        terminal.start()
+        return terminal, out, feed
+
+    def test_a_typed_line_is_echoed_and_routed_to_the_reader(self):
+        terminal, out, feed = self.make()
+        feed.put("hello\r")
+        line = terminal.read_line()
+        feed.close()
+        terminal.stop()
+
+        self.assertEqual(line, "hello")
+        self.assertIn("hello", visible(out.getvalue()))
+
+    def test_backspace_edits_the_buffer(self):
+        terminal, out, feed = self.make()
+        feed.put("ab\x08c\r")
+        self.assertEqual(terminal.read_line(), "ac")
+        self.assertIn("> ac\n", visible(out.getvalue()), "回显和退格都落在输入行上")
+        feed.close()
+        terminal.stop()
+
+    def test_alt_backspace_and_delete_also_remove_the_last_character(self):
+        terminal, _out, feed = self.make()
+        feed.put("ab\x1b\x7f")  # 有的终端把退格发成 ESC + DEL
+        feed.put("c")
+        feed.put("\x1b[3~")  # Delete 键
+        feed.put("\r")
+        self.assertEqual(terminal.read_line(), "a", "ESC+DEL 和 Delete 都当退格")
+        feed.close()
+        terminal.stop()
+
+    def test_an_escape_sequence_does_not_become_input(self):
+        terminal, _out, feed = self.make()
+        feed.put("\x1b[A\r")
+        self.assertEqual(terminal.read_line(), "")
+        feed.put("x\r")
+        self.assertEqual(terminal.read_line(), "x")
+        feed.close()
+        terminal.stop()
+
+    def test_a_windows_special_key_is_ignored(self):
+        terminal, _out, feed = self.make()
+        feed.put("\xe0H\r")  # 上方向键：getwch 的扫描码前缀 + 键码
+        self.assertEqual(terminal.read_line(), "")
+        feed.put("x\r")
+        self.assertEqual(terminal.read_line(), "x")
+        feed.close()
+        terminal.stop()
+
+    def test_ctrl_c_calls_the_interrupt_callback(self):
+        terminal, _out, feed = self.make()
+        called = threading.Event()
+        terminal.on_interrupt = called.set
+        feed.put("\x03")
+        self.assertTrue(called.wait(1))
+        feed.close()
+        terminal.stop()
+
+    def test_ctrl_d_is_end_of_input(self):
+        terminal, _out, feed = self.make()
+        feed.put("\x04")
+        with self.assertRaises(EOFError):
+            terminal.read_line()
+        feed.close()
+        terminal.stop()
+
+
+class QuestionTest(unittest.TestCase):
+    def make(self):
+        feed = CharFeed()
+        out = io.StringIO()
+        terminal = Terminal(
+            stream=out,
+            interactive=True,
+            char_source=feed,
+            width=80,
+        )
+        terminal.start()
+        return terminal, out, feed
+
+    def test_an_answer_goes_to_the_pending_question_not_the_command_queue(self):
+        terminal, out, feed = self.make()
+        answers: list[str] = []
+
+        def asker() -> None:
+            answers.append(terminal.ask(["[y/N] 要执行命令，允许吗？"], ("y", "n")))
+
+        thread = threading.Thread(target=asker)
+        thread.start()
+        self._wait_for(terminal, lambda: terminal._pending is not None)  # noqa: SLF001
+        feed.put("y\r")
+        thread.join(2)
+
+        self.assertEqual(answers, ["y"])
+        text = visible(out.getvalue())
+        self.assertIn("要执行命令，允许吗？", text)
+        self.assertIn("[y/N]", text)
+
+        feed.put("next\r")
+        self.assertEqual(terminal.read_line(), "next", "回答没有漏进命令队列")
+        feed.close()
+        terminal.stop()
+
+    def test_cancel_returns_denial_and_clears_the_question(self):
+        terminal, out, feed = self.make()
+        cancel = threading.Event()
+        answers: list[str] = []
+
+        def asker() -> None:
+            answers.append(terminal.ask(["取消测试"], ("y", "n"), cancel=cancel))
+
+        thread = threading.Thread(target=asker)
+        thread.start()
+        self._wait_for(terminal, lambda: terminal._pending is not None)  # noqa: SLF001
+        cancel.set()
+        thread.join(2)
+
+        self.assertEqual(answers, ["n"])
+        self.assertIn("已取消这次等待", visible(out.getvalue()))
+        self.assertIsNone(terminal._pending)  # noqa: SLF001
+        feed.close()
+        terminal.stop()
+
+    @staticmethod
+    def _wait_for(terminal: Terminal, predicate, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.005)
+        raise AssertionError("等待输入线程进入问题状态超时")
+
+
+if __name__ == "__main__":
+    unittest.main()

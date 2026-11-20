@@ -116,8 +116,8 @@ class PersistenceFixture(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            code = cli.run_turn(messages, task, session)
-        return code, messages
+            result = cli.run_turn(messages, task, session)
+        return result.code, messages
 
     def run_repl(self, session: cli.Session, lines: list[str], messages: list | None = None) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()

@@ -308,7 +308,7 @@ class CompactionLoopTest(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            return cli.run_turn(messages, task, session)
+            return cli.run_turn(messages, task, session).code
 
     def compact_records(self) -> list[dict]:
         return [

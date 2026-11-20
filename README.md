@@ -1,14 +1,16 @@
 # CarryCode
 
-一个尽量小的终端 agent loop：核心只用 Python 标准库，Skill 发现用 PyYAML。模型可以调用 13 个工具（`bash` / `read_file` / `write_file` / `edit_file` / `glob` / `grep` / `update_plan` / `load_skill` / `memory`，再加 4 个管理只读子 agent 的工具），看结果，再决定下一步；需要同时查几件事时，它还能派只读子 agent 出去。
+一个尽量小的终端 agent loop：核心使用 Python，Skill 发现用 PyYAML，交互终端使用 prompt_toolkit。普通回合模型可以调用 13 个工具（`bash` / `read_file` / `write_file` / `edit_file` / `glob` / `grep` / `update_plan` / `load_skill` / `memory`，再加 4 个管理只读子 agent 的工具），看结果，再决定下一步；需要同时查几件事时，它还能派只读子 agent 出去。Goal 回合再多两个工具（`get_goal` / `update_goal`），让模型能在多轮之间接着做一个用户给的目标。
 
-除了每轮追加的会话文件，还有两层跨轮、跨会话的东西：项目里的 `CaAgent.md` 固定规则，和按项目隔离、存在用户目录里的项目记忆。计划状态、子 agent 记录仍然只在内存里（计划快照会随压缩快照落盘）。入口在 `carrycode/__main__.py`，请求在 `carrycode/model.py`，循环在 `carrycode/agent_loop.py`，会话文件的读写与恢复在 `carrycode/session_store.py` 和 `carrycode/session_history.py`，压缩在 `carrycode/compact.py`，子 agent 在 `carrycode/subagents.py`，工具都在 `carrycode/tools/` 下（一个工具一个文件），审批在 `carrycode/permissions.py`，system 组装在 `carrycode/prompt.py`，本地 Skill 在 `carrycode/skills.py`（发现与加载）和 `carrycode/skill_context.py`（目录段），固定规则在 `carrycode/rules.py`，项目记忆在 `carrycode/memory.py`（存储、筛选、提取、整理、明确要求写入）和 `carrycode/memory_context.py`（注入块与版本），写记忆的模型入口在 `carrycode/tools/memory.py`。
+除了每轮追加的会话文件，还有两层跨轮、跨会话的东西：项目里的 `CaAgent.md` 固定规则，和按项目隔离、存在用户目录里的项目记忆。计划、Goal 和子 agent 记录只活在内存里（计划快照和 Goal 快照会随压缩快照落盘）。入口在 `carrycode/__main__.py`，请求在 `carrycode/model.py`，循环在 `carrycode/agent_loop.py`，会话文件的读写与恢复在 `carrycode/session_store.py` 和 `carrycode/session_history.py`，压缩在 `carrycode/compact.py`，子 agent 在 `carrycode/subagents.py`，Goal 状态在 `carrycode/goal.py`，调度在 `carrycode/goal_runner.py`，终端界面在 `carrycode/terminal.py`，工具都在 `carrycode/tools/` 下（一个工具一个文件），审批在 `carrycode/permissions.py`，system 组装在 `carrycode/prompt.py`，本地 Skill 在 `carrycode/skills.py`（发现与加载）和 `carrycode/skill_context.py`（目录段），固定规则在 `carrycode/rules.py`，项目记忆在 `carrycode/memory.py`（存储、筛选、提取、整理、明确要求写入）和 `carrycode/memory_context.py`（注入块与版本），写记忆的模型入口在 `carrycode/tools/memory.py`。
+
+> 状态：交互终端已替换为 prompt_toolkit，常驻 Goal 栏默认启用，旧的逐键读取终端已归档。单轮 12 步上限改成结束后继续下一轮，恢复时使用“沿用现有计划”的续跑消息；真实 API 下的 Goal 行为仍未校准，所以 Goal 功能还没有验收。详见 [docs/goal-migration-plan.md](docs/goal-migration-plan.md)。
 
 ## 跑起来
 
 ```powershell
 cd CarryCode
-pip install -e .        # 只为了 PyYAML（Skill 用）；不装也能跑，只是 Skill 停用
+pip install -e .        # 安装 PyYAML 和交互终端依赖 prompt_toolkit
 .\run-carrycode.cmd
 ```
 
@@ -33,6 +35,11 @@ pip install -e .        # 只为了 PyYAML（Skill 用）；不装也能跑，�
 |---|---|
 | `/help` | 看命令 |
 | `/plan` | 看当前计划（只读，不打印到聊天记录里） |
+| `/goal` | 看当前 Goal：状态、完成标准、计划（只读） |
+| `/goal <描述>` | 创建并启动一条跨回合 Goal；已有 Goal 时先清除 |
+| `/goal pause` | 暂停正在执行的 Goal，等当前请求或工具返回 |
+| `/goal resume` | 恢复 paused 或 blocked 的 Goal |
+| `/goal clear` | 清除 Goal，保留 Plan 和工作区改动 |
 | `/memory` | 看项目记忆目录：条数、类型、来源、整理进度（只读） |
 | `/context` | 看上下文占用：窗口、已用、用量锚点、估算系数 |
 | `/compact` | 立刻压缩一次上下文（快照写进会话文件） |
@@ -85,35 +92,36 @@ ANTHROPIC_MODEL=deepseek-v4-flash
 
 `CARRYCODE_MODEL` 也认（兼容旧配置）。没有 `.env` 时直接用环境变量即可。
 
-会话文件默认写到 `~/.carrycode/sessions/`；`CARRYCODE_SESSION_DIR` 可以换根目录（测试、演示用，见下面的“会话保存与恢复”）。项目记忆默认写到 `~/.carrycode/memory/`；`CARRYCODE_MEMORY_DIR` 可以换根目录。
+会话文件默认写到 `~/.carrycode/sessions/`；`CARRYCODE_SESSION_DIR` 可以换根目录（测试、演示用，见下面的“会话保存与恢复”）。项目记忆默认写到 `~/.carrycode/memory/`；`CARRYCODE_MEMORY_DIR` 可以换根目录。交互终端与常驻 Goal 栏默认启用（创建 Goal 后显示）；`CARRYCODE_GOAL_BAR=0` 隐藏栏，`CARRYCODE_PLAIN_UI=1` 或 `CARRYCODE_TUI=0` 切换到纯文本。
 
 ## 它怎么工作
 
-1. 每轮开头组装一次系统提示（`prompt.py`），和任务、13 个工具的定义一起发给模型；
+1. 每轮开头组装一次系统提示（`prompt.py`），和任务、工具定义一起发给模型。普通回合 13 个工具，Goal 回合 15 个；
 2. 模型返回 `tool_use` 就交给 `dispatch()`：查名字、跑函数、把结果变成 `tool_result` 回传；
-3. 重复直到 `stop_reason` 不是 `tool_use`，打印最终回答；一回合最多 12 次模型请求，用满后再要一次不带工具的收尾请求（不计入这 12 次）。
+3. 重复直到 `stop_reason` 不是 `tool_use`，打印最终回答；一回合最多 12 次模型请求。普通回合用满后补一次不带工具的收尾请求（不计入这 12 次），Goal 回合不补收尾，直接由调度器续跑下一轮。
 
 assistant 的原始 content blocks（含 thinking）原样进历史——DeepSeek 的 Anthropic 兼容端点要求这样回传。
 
 ### 系统提示怎么组装
 
-system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原样复用；下一轮按当时的环境、`CaAgent.md`、Skill 目录重新组装。五个 section 顺序固定，空的那段直接不出现：
+system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原样复用；下一轮按当时的环境、`CaAgent.md`、Skill 目录重新组装。六个 section 顺序固定，空的那段直接不出现：
 
 | 顺序 | section | 内容 |
 |---|---|---|
 | 1 | `identity` | 身份和语言风格（解释用中文，代码与路径保持原样） |
 | 2 | `work_rules` | 工具用法、审批、计划规则、子 agent 约束、明确要求记忆的时机、项目记忆优先级 |
-| 3 | `environment` | 工作区、操作系统、命令走 `cmd` 还是 `sh` |
-| 4 | `project_rules` | 本回合的 `CaAgent.md` 快照（见下面的「固定规则」） |
-| 5 | `skill_catalog` | Skill 的名字、来源、简介；正文按需 `load_skill`（见「Skill」） |
+| 3 | `goal_rules` | Goal 回合的固定规矩（先规划、final 不等于完成、blocked/completed 怎么报）；普通回合不出现 |
+| 4 | `environment` | 工作区、操作系统、命令走 `cmd` 还是 `sh` |
+| 5 | `project_rules` | 本回合的 `CaAgent.md` 快照（见下面的「固定规则」） |
+| 6 | `skill_catalog` | Skill 的名字、来源、简介；正文按需 `load_skill`（见「Skill」） |
 
 工具 schema 继续走 API 的 `tools` 字段，不复制进提示词。主 agent 和这一轮起的子 agent 用同一份规则与目录快照（子 agent 是白名单视图），但子 agent 的 system 是另一套 section：只读、只能用 `read_file` / `glob` / `grep` / `load_skill`，看不到 `bash`、`spawn_agent` 这些说明。
 
-**计划不在 system 里**。计划每一步都可能变，放进 system 等于每一步换一次请求开头，同一条用户提示的前后两份请求还会收到不同的固定指令。现在 system 只有稳定规则，计划以快照形式出现在消息里：`update_plan` 的结果就是最新完整清单；压缩、恢复或回退让上下文里少了当前快照时，下一份请求之前补一份（见下面的「计划」）。
+**计划和 Goal 不在 system 里**。两者的状态每一步都可能变，放进 system 等于每一步换一次请求开头，同一条用户提示的前后两份请求还会收到不同的固定指令。现在 system 只有稳定规则（Goal 回合多一段固定的 `goal_rules`），状态以快照形式出现在消息里：`update_plan` / `update_goal` 的结果就是最新完整状态；压缩、恢复或回退让上下文里少了当前快照时，下一份请求之前补一份（见下面的「计划」和「Goal」）。
 
-同一份快照重复组装逐字相同；system 的变化只来自环境、规则文件或 Skill 目录的变化，且都在下一轮生效。这里不承诺服务端一定命中前缀缓存：命中取决于实际服务，设计上只保证「同一回合内 system 不变、历史只追加」。
+同一份快照重复组装逐字相同；system 的变化只来自环境、规则文件、Skill 目录，以及这一轮是不是 Goal 回合，且都在下一轮生效。这里不承诺服务端一定命中前缀缓存：命中取决于实际服务，设计上只保证「同一回合内 system 不变、历史只追加」。
 
-恢复和压缩之后都按冷启动算。恢复只回放对话文字，原来的工具调用、工具结果和内部上下文不在新请求里，前缀从第一处缺失就断开，跟计划恢不恢复无关；压缩换掉整段历史，同理。
+恢复和压缩之后都按冷启动算。恢复只回放对话文字，原来的工具调用、工具结果和内部上下文不在新请求里，前缀从第一处缺失就断开，跟计划、Goal 恢不恢复无关；压缩换掉整段历史，同理。
 
 ### 会话保存与恢复
 
@@ -147,6 +155,8 @@ system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原�
 | `compact` | 压缩快照：模型可见历史从这里重建（见下面的「上下文压缩」） |
 | `memory_inject` | 追加进上下文的一块项目记忆：实际正文 + 条目 id、修订号、名字（见下面的「项目记忆」） |
 
+`message` 记录可以带 `"internal":"synthesize" / "conclude" / "goal"`：这些是程序自己塞进上下文的内部消息（综合、收尾、Goal 续跑）。恢复时它们留在完整记录和模型上下文里，但不算用户说过的真实输入，也不作为会话标题。
+
 写入顺序：
 
 1. 用户提问先写，写成功才发模型请求；
@@ -158,11 +168,11 @@ system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原�
 
 恢复规则：
 
-- 展示按文件顺序、按轮次拼出用户问题、assistant 文本、工具名 + 入参、工具结果原文。恢复会话时只显示用户问题和 assistant 回答，工具调用、结果、内部提示和记忆注入都不展开；完整记录仍然在 JSONL 里。
+- 展示按文件顺序、按轮次拼出用户问题、assistant 文本、工具名 + 入参、工具结果原文。恢复会话时只显示用户问题和 assistant 回答，工具调用、结果、内部提示（含 Goal 续跑）和记忆注入都不展开；完整记录仍然在 JSONL 里。
 - 最后一个没有 `turn_end` 的轮次算未完成：已经记下的内容全部保留。有 `tool_start` 没结果的调用标成“结果未知，可能已产生副作用”，没有 `tool_start` 的调用标成“未执行”；状态写进 `recovery` 记录，中断轮次另写 `turn_end(interrupted)`。恢复的模型上下文只回放对话文字，不再拼这些合成结果，警告照旧打印。
 - 第一次恢复会把恢复标记写回文件；再次恢复结果一样，不会重复执行工具。恢复本身不发请求、不执行工具。
 - 恢复只恢复对话：计划清空、子 agent 不重启、审批的临时决定不恢复。system 按当前环境、规则和 Skill 目录重新组装；计划从空清单开始，旧快照不会从历史里被当成当前计划。不承诺逐字重放当时的请求。
-- 恢复只回放对话文字：用户问过什么、assistant 当时怎么答的。工具调用、工具结果、thinking、内部提示和记忆注入块都不回放；需要时重新执行或重新读取。
+- 恢复只回放对话文字：用户问过什么、assistant 当时怎么答的。工具调用、工具结果、thinking、内部提示（含 Goal 续跑）、Goal 快照和记忆注入块都不回放；需要时重新执行或重新读取。
 - 中断那一轮的工作区副作用仍然要用户自己检查：日志和 `recovery` 里写着哪些调用可能已经开始执行。
 - 文件末尾如果是半行（进程写一行的中途被杀），打开时先把它抄到 `<id>.jsonl.broken-tail`，再把主文件截到最后一个换行；中间损坏、未知版本、ID 对不上则停止恢复并报行号，不猜着跳过。
 - 压缩快照只有在它所在的轮次正常结束（`completed` / `incomplete`）后才生效，恢复时从最新的有效快照重建对话文字；展示仍按原始记录，不展开快照里的旧消息。
@@ -184,7 +194,7 @@ system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原�
 - 摘要按七段写，第一段是原始目标；摘要消息开头注明「前面的内容已不在上下文里，需要时重新读取，不要凭印象推断」
 - 压完校验：必须更短、首条是 user、不能新造孤立的工具配对
 - 旧的记忆注入块先按结构化记录剔除，不进摘要也不留在尾段；本轮仍然有效的那块重新放在摘要之后（见「项目记忆」）
-- 压完检查当前计划：摘要把最后一份计划快照压掉时补一份在尾段之后，跟压缩快照一起落盘（见「计划」）
+- 压完检查当前计划和 Goal：摘要把最后一份快照压掉时补一份在尾段之后，跟压缩快照一起落盘（见「计划」和「Goal」）
 
 摘要那一次请求也走同一把请求锁和同一份统计，但不碰上下文锚点：它发的是一段临时提示，不能当成「当前上下文有多大」的证据。记忆的筛选、提取、整理请求走同一条路（`track_context=False`），报告里单独记一项。
 
@@ -221,6 +231,59 @@ system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原�
 计划只活在内存里：`/new` 一起清空；`--resume` 也只恢复对话，不恢复计划（恢复后从空清单开始）。压缩快照里会带着当前计划一起落盘，但恢复投影会把计划快照从对话视图里排除，旧计划不会被当成用户要求重新读一遍。
 
 界面要看进度就读 `PlanManager` 的快照（`/plan` 就是这么做的），不要去聊天记录里解析。
+
+### Goal
+
+Goal 是用户给的一个跨回合目标，Plan 是它下面的 Todo。Goal 只活在当前进程里：重启、恢复会话都不会把它带回来；会话文件照旧记录每一轮对话，但不据此恢复 Goal。
+
+目标原文属于用户。模型不能改写、删除，也不能自己把 paused / blocked 恢复成 active；恢复只有 `/goal resume`。状态四种：
+
+| 状态 | 含义 | 谁改 |
+|---|---|---|
+| `active` | 正在执行，普通 final 之后自动开下一轮 | 用户创建/恢复；模型报告完成或阻塞 |
+| `paused` | 停下等用户，计划和标准保留 | 用户 `/goal pause`；执行失败、空转也会暂停 |
+| `blocked` | 模型做不下去，必须带原因 | 模型 `update_goal blocked` |
+| `completed` | 目标完成，带摘要和逐条检查说明 | 模型 `update_goal completed`，通过结构校验才生效 |
+
+创建之后先规划：`update_plan` 提交一份非空计划，再 `update_goal set_criteria` 设置完成标准。创建 Goal 时已经存在的计划不算“已规划”；`GoalManager` 记下创建那一刻的计划指纹，之后真的变了才算。计划被清空，或者在暂停期间发生变化，会标 `needs_replan`，恢复后要重新确认计划和标准；普通的暂停和恢复不会设置这个标记，续跑消息明确要求沿用已有计划。
+
+完成校验只看结构：计划非空、所有 Todo 都 completed、完成标准非空、每条标准按顺序对应一条非空检查说明。第一版不核对检查说明里的证据，模型写什么就存什么。
+
+调度器在 `run_turn` 外层（`goal_runner.py`）。一轮结束不代表目标结束：状态还是 active，就追加一条标记 `internal="goal"` 的续跑消息再开一轮。连续三个自动续跑回合没有调用工具，就暂停，防止模型一直说“继续”却什么都不做；初始用户回合不计入。单轮撞到 12 步上限只结束这一轮，调度器换一条“接着做”的续跑消息再开一轮；模型请求、工具执行或会话保存出错才暂停并写清原因。续跑和 `/goal resume` 都明确要求沿用已有计划，只在确实缺步骤时追加，不重建或复制已有条目。
+
+Goal 的状态不放进 system。`get_goal` / `update_goal` 的工具结果，以及会话层在每次请求前补的快照，是模型唯一的状态来源。快照和 Plan 快照一样只追加，永远落在一批完整 `tool_result` 之后（或用户提问之后），不会插进一组 `tool_use` / `tool_result` 中间；压缩之后会话层会把当前 Goal 快照补回去。
+
+#### 常驻 Goal 栏
+
+交互终端默认启用，使用 `prompt_toolkit` 处理输入编辑和界面重绘。创建 Goal 后，常驻栏显示在输入行上方，包含状态、计划进度和目标摘要：
+
+```text
+› /goal 修好登录
+● Goal 已创建：修好登录
+
+◆ Goal  执行中  1/3 完成
+  修好登录
+  计划或标准需要重新确认（/goal 查看详情）
+执行中 ›
+```
+
+`terminal.py` 将后台输出交给 `prompt_toolkit` 的终端协调机制，状态行、Goal 栏和输入行随之重绘。栏里分行显示状态、计划进度和目标；暂停、阻塞或完成时附上原因或摘要。宽度按终端列数截断，中文算两列。完成标准的详情可用 `/goal` 查看。
+
+非交互终端（例如管道）退回纯文本：没有光标移动或常驻栏，使用 `/goal` 查看完整状态。`CARRYCODE_PLAIN_UI=1` 可以强制走这条路。
+
+#### 暂停和输入
+
+交互终端默认启用。纯文本模式同步执行，不能中途输入 `/goal pause`；Ctrl-C 仍可中断当前回合并暂停 Goal。
+
+交互终端只有一个读取输入的线程。回合和 Goal 调度在工作线程里跑，主循环只处理命令。执行期间普通输入会被拒绝，提示等这一轮结束或用 `/goal pause`；`/new`、`/resume`、`/exit` 会先停止再继续。
+
+`/goal pause` 先显示“正在暂停”，把状态改成 paused，再置取消信号。执行链在发下一次模型请求、开始下一个工具、启动下一轮之前检查信号；已经在路上的请求和工具等它们返回，不设强制超时。等得久时，状态行会写清在等模型响应、执行工具还是等子 agent 退出。暂停收尾期间，恢复和普通任务会被拒，清除会等执行线程退出再动手。
+
+审批等待也能被取消：`Terminal.ask` 在暂停时把等待按拒绝处理，不当作批准；还没开始的工具调用补一条“没有执行”的结果，历史里的调用和结果始终配对。
+
+Ctrl-C 不是协作式暂停：它中断当前回合；Goal 会被暂停并写明是用户中断。EOF、`/exit`、`/new`、`/resume` 都会先停调度、等线程退出，再走原来的收尾。进程重启后没有 Goal，需要重新 `/goal`。
+
+需要用户补充信息时，模型用 `update_goal blocked` 把问题写进原因，不要猜。用户回答后 `/goal resume` 继续；第一版没有单独的 `ask_user` 工具。
 
 ### Skill
 
@@ -409,15 +472,15 @@ compact 摘要块
 | bash | 2 |
 ```
 
-装了 `rich` 就按终端样式渲染（`pip install -e .[render]`）；没装就退化成带 ANSI 的纯文本，不报错、不影响退出——Skill 之外的默认依赖只有 PyYAML，rich 仍然是可选的。钩子只做通知：handler 自己出错会被就地吞掉，不会把退出流程一起弄挂。
+装了 `rich` 就按终端样式渲染（`pip install -e .[render]`）；没装就退化成带 ANSI 的纯文本，不报错、不影响退出。默认依赖为 PyYAML 和 prompt_toolkit，rich 仍然是可选的。钩子只做通知：handler 自己出错会被就地吞掉，不会把退出流程一起弄挂。
 
 模型请求和工具调用都把子 agent 的算进去（同一把锁、同一份账），任务轮数只数主 agent 的回合。记忆的筛选、提取、整理和压缩摘要也算请求，但不写进主对话，也不参与上下文用量锚点。记忆的三类请求在报告里分开记「次数 · 等待时间」：次数看批量门槛省下了多少请求，等待时间看状态提示覆盖的是哪一段。
 
 ### 工具表为什么是常量
 
-工具清单由 `tools/__init__.py` 装配：按固定顺序登记，`TOOL_SCHEMAS` 在加载时算一次，之后每次请求原样发出去。工具顺序、说明文字都不随请求变化，所以请求开头那段逐字相同，服务端的前缀缓存才认得出来——改一个字段，就从那个字往后全部重算。测试里有一条断言盯着这个顺序（`tests/test_architecture.py`）。
+工具清单由 `tools/__init__.py` 装配：按固定顺序登记，普通回合的 `TOOL_SCHEMAS` 和 Goal 回合的 `GOAL_TOOL_SCHEMAS` 在加载时各算一次，之后每次请求原样发出去。工具顺序、说明文字都不随请求变化，所以请求开头那段逐字相同，服务端的前缀缓存才认得出来——改一个字段，就从那个字往后全部重算。测试里有一条断言盯着这个顺序（`tests/test_architecture.py`）。
 
-要停用某个工具，在 `dispatch()` 里拒绝并返回结果，不要从册子里删：删掉会改变发出去的说明，等于每次请求都换个开头。
+要停用某个工具，在 `dispatch()` 里拒绝并返回结果，不要从册子里删：删掉会改变发出去的说明，等于每次请求都换个开头。Goal 工具用 `goal_only` 标记，普通清单里不出现，dispatch 也只在对应用回合放行。
 
 ## 审批
 
@@ -465,6 +528,8 @@ Skill 的两个根目录是**只读范围**：`read_file` 读那里不弹审批�
 | `close_agent` | 请求关闭并等它真的退出 | `agent_id` |
 | `load_skill` | 读出一个本地 Skill 的正文（名字来自系统提示里的目录） | `name` |
 | `memory` | 把用户明确要求长期记住的事写进项目记忆，或改写已有的一条 | `action`（`save` / `list`）、`name`、`type`、`description`、`body`，改已有条目带 `id` |
+| `get_goal` | 读当前 Goal 和计划；只在 Goal 回合开放 | 无 |
+| `update_goal` | 设置完成标准、报告阻塞或完成；只在 Goal 回合开放 | `action`（`set_criteria` / `blocked` / `completed`）、`criteria`、`reason`、`summary`、`checks` |
 
 `edit_file` 的 `old_string` 必须和文件里的字符完全一致（含缩进和换行）；找不到、或者出现多次，都直接作为错误结果返回，让模型自己补上下文——不去猜改哪一处。CRLF 的文件会自动保住原来的行尾。
 
@@ -475,6 +540,10 @@ Skill 的两个根目录是**只读范围**：`read_file` 读那里不弹审批�
 ## 现在没有
 
 - 压缩：自动压缩只在轮次结束时尝试，手动用 `/compact`；`CARRYCODE_CONTEXT_WINDOW` 可以覆盖窗口，不填就按模型名查表。
+- Goal 只活在进程内：退出、重启、恢复会话都不保留它；目标原文不能改，模型也不能自己恢复 paused / blocked。
+- 真实 API 下的 Goal 行为还没校准：模型是否按提示沿用计划、会不会一直撞步数上限，仍然未知。
+- 没有 `ask_user` 工具：需要信息时模型用 `update_goal blocked` 把问题写进原因，用户回答后 `/goal resume`。
+- 非交互终端没有第二个线程可协调：任务和 Goal 同步跑完才读下一行，执行期间没法输入 `/goal pause`；Goal 栏只在输入前打印一次。
 - 记忆的查看、编辑、删除命令只做了只读的 `/memory`；筛选、提取和整理都在同步执行，没有后台线程、向量库或跨项目自动记忆。写入只有模型的 `memory` 工具和轮后批量提取两条路。
 - 规则文件只认 `CaAgent.md`：不支持 `@` 引用、规则目录、额外本地覆盖文件；也不自动改写规则。
 - 子 agent 的记录和报告只活在内存里，退出就没了；恢复时也不会重启它们。
@@ -489,7 +558,7 @@ Skill 的两个根目录是**只读范围**：`read_file` 读那里不弹审批�
 python -m unittest discover -s tests -t .
 ```
 
-现在有 21 个测试文件、470 条用例（跳过 3 条）：架构约束（工具层不许反向 import、工具顺序固定、每个工具都有说明和参数、空参数工具要登记）、审批判定（假 asker，断言问没问、允不允许；含 Skill 根目录的只读范围）、系统提示组装（section 顺序、主/子 agent 各自的规则、同一份快照逐字相同、空段省略）、计划状态（整表替换、id 规则、订阅、重置）、计划快照（渲染与标记、没变化、清空、历史里认快照、缺了才补、工具外变更）、循环里的计划（假模型，断言同一回合 system 不变、快照跟着 `update_plan` 结果走、不重复追加、不拆工具配对）、`update_plan`（接参、完整快照、错误结果、未绑定时的兜底）、子 agent（独立消息、共享请求锁、白名单、并发上限、等待/超时、关闭、自动收集与失败兜底、步数/输出上限的兜底报告、Ctrl-C 和 `/new` 清理、终端提示）、子 agent 工具（参数校验、未绑定兜底、JSON 结果）、Skill（frontmatter 解析与校验、项目级覆盖、同源重名、上限、路径与符号链接越界、刷新时机、白名单视图、终端事件）、循环里的 Skill（假模型，`load_skill → read_file` 链路、system 里只有目录没有正文、子 agent 白名单、读 Skill 目录不弹审批）、固定规则（Git 工作树定位、全局/项目/子目录优先级、稳定渲染、空文件与损坏文件、单份与整轮上限、每轮快照、综合与子 agent 接入）、项目记忆（条目与目录读写、原子替换、ID 与路径安全、state 进度、原始日志证据、跨压缩取原文、每批来源轮次校验、提取与更新、结构校验、5 轮 / 1,200 token 门槛、明确要求写入与来源核对、筛选与关键词降级、整理显式合并删除与整批放弃）、项目记忆的注入（块拼装与长度预算、同修订去重、新版替代旧版、首次 / 修订来源、memory_inject 记录与重放、压缩后摘要在前 / 记忆在后、恢复的注入集合）、循环里的记忆（真会话 + 假模型：轮后提取、`memory` 工具当场写入、次轮注入、压缩、重启恢复只带对话文字并重新注入、新会话复用，截断/失败不前进进度、门槛以内不发请求）、会话报告与钩子（不联网，断言统计和 markdown 拼得对；记忆分项的次数与耗时）、渲染（纯文本兜底的结构与"不出 ANSI"）、会话文件（目录隔离、ID 校验、跨进程锁、半行隔离、中间损坏报行号、追加/读回）、恢复投影（合成记录：角色配对、中断占位、恢复记录幂等、压缩快照是否生效、结构错误、对话视图只留文字）、压缩（窗口表与环境变量覆盖、估算自校准、切口不拆工具对、压不成时整体放弃、落盘后重建一致、手动压缩必须补结束标记、压缩快照里保留当前计划）、会话集成（真会话文件 + 假模型：保存后重建一字不差、保存失败不执行工具、Ctrl-C 保留半轮、`/sessions` `/resume` `/new`、`--resume` 和一次性任务）。
+现在有 28 个测试文件、579 条用例（跳过 3 条）：架构约束（工具层不许反向 import、工具顺序固定、Goal 工具只出现在完整清单、每个工具都有说明和参数、空参数工具要登记）、审批判定（假 asker，断言问没问、允不允许；含 Skill 根目录的只读范围）、系统提示组装（section 顺序、主/子 agent 各自的规则、同一份快照逐字相同、空段省略、Goal 规矩只在 Goal 回合出现）、计划状态（整表替换、id 规则、订阅、重置）、计划快照（渲染与标记、没变化、清空、历史里认快照、缺了才补、工具外变更）、循环里的计划（假模型，断言同一回合 system 不变、快照跟着 `update_plan` 结果走、不重复追加、不拆工具配对）、`update_plan`（接参、完整快照、错误结果、未绑定时的兜底）、子 agent（独立消息、共享请求锁、白名单、并发上限、等待/超时、关闭、自动收集与失败兜底、步数/输出上限的兜底报告、Ctrl-C 和 `/new` 清理、终端提示）、子 agent 工具（参数校验、未绑定兜底、JSON 结果）、Skill（frontmatter 解析与校验、项目级覆盖、同源重名、上限、路径与符号链接越界、刷新时机、白名单视图、终端事件）、循环里的 Skill（假模型，`load_skill → read_file` 链路、system 里只有目录没有正文、子 agent 白名单、读 Skill 目录不弹审批）、固定规则（Git 工作树定位、全局/项目/子目录优先级、稳定渲染、空文件与损坏文件、单份与整轮上限、每轮快照、综合与子 agent 接入）、项目记忆（条目与目录读写、原子替换、ID 与路径安全、state 进度、原始日志证据、跨压缩取原文、每批来源轮次校验、提取与更新、结构校验、5 轮 / 1,200 token 门槛、明确要求写入与来源核对、筛选与关键词降级、整理显式合并删除与整批放弃）、项目记忆的注入（块拼装与长度预算、同修订去重、新版替代旧版、首次 / 修订来源、memory_inject 记录与重放、压缩后摘要在前 / 记忆在后、恢复的注入集合）、循环里的记忆（真会话 + 假模型：轮后提取、`memory` 工具当场写入、次轮注入、压缩、重启恢复只带对话文字并重新注入、新会话复用，截断/失败不前进进度、门槛以内不发请求）、会话报告与钩子（不联网，断言统计和 markdown 拼得对；记忆分项的次数与耗时）、渲染（纯文本兜底的结构与"不出 ANSI"）、会话文件（目录隔离、ID 校验、跨进程锁、半行隔离、中间损坏报行号、追加/读回）、恢复投影（合成记录：角色配对、中断占位、恢复记录幂等、压缩快照是否生效、结构错误、对话视图只留文字，Goal 快照不进对话视图）、压缩（窗口表与环境变量覆盖、估算自校准、切口不拆工具对、压不成时整体放弃、落盘后重建一致、手动压缩必须补结束标记、压缩快照里保留当前计划和 Goal 快照）、会话集成（真会话文件 + 假模型：保存后重建一字不差、保存失败不执行工具、Ctrl-C 保留半轮、`/sessions` `/resume` `/new`、`--resume` 和一次性任务）、Goal 状态（规划门槛、创建后计划指纹、清空计划、暂停期间计划变化、完成校验、只有用户能恢复）、Goal 快照与常驻栏（单行快照、认快照、压缩后补回、清除标记、`/goal` 状态、宽度截断）、Goal 回合（模式工具、Goal 不在普通回合出现、伪造工具被拒、内部续跑标记、取消与工具配对、审批等待取消、工具计数）、Goal 调度（自动续跑、空转保护、步数上限继续下一轮、恢复沿用计划、完成与暂停竞态、同步/后台暂停、恢复与清除、未处理错误收成 paused）、对话框里的 Goal 命令（创建/查看/暂停/恢复/清除、`/new` `/resume` 清理）、终端界面（prompt_toolkit 输入、常驻栏、审批问答、取消问答、纯文本兜底）。
 
 ## 文件
 
@@ -507,6 +576,10 @@ CarryCode\
 │  ├─ prompt.py            system 组装：具名 section、主/子 agent 两套规则、快照
 │  ├─ plan.py              计划状态：PlanManager（存、校验、订阅）
 │  ├─ plan_context.py      计划快照：渲染、认快照、下一次请求前要不要补
+│  ├─ goal.py              目标状态：GoalManager（规划门槛、完成校验、暂停/恢复）
+│  ├─ goal_context.py      Goal 快照、/goal 状态和终端常驻栏的呈现
+│  ├─ goal_runner.py       Goal 调度：自动续跑、空转保护、协作式暂停
+│  ├─ terminal.py          终端界面：常驻 Goal 栏、唯一输入线程、审批问答
 │  ├─ rules.py             固定规则：项目根定位、CaAgent.md 发现与渲染（RuleManager）
 │  ├─ memory.py            项目记忆：存储、筛选、提取、更新、整理、明确要求写入（MemoryManager）
 │  ├─ memory_context.py    记忆注入块：拼装、版本判定、压缩后重排（MemoryContext）
@@ -534,7 +607,10 @@ CarryCode\
 │     ├─ wait_agent.py
 │     ├─ close_agent.py
 │     ├─ load_skill.py     读 Skill 正文：bind 到 SkillManager，主、子共用 render
-│     └─ memory.py         memory 工具：bind 到 MemoryManager.remember，用户明确要求时写记忆
+│     ├─ memory.py         memory 工具：bind 到 MemoryManager.remember，用户明确要求时写记忆
+│     ├─ goal_bind.py      get_goal / update_goal 共用的接线：GoalManager + 两段渲染
+│     ├─ get_goal.py       读当前 Goal 和计划（只在 Goal 回合开放）
+│     └─ update_goal.py    设置完成标准、报告阻塞或完成（只在 Goal 回合开放）
 ├─ tests\
 │  ├─ __init__.py
 │  ├─ fixtures\skills\    两个样例：repo-orientation（带 references）、code-review
@@ -545,6 +621,13 @@ CarryCode\
 │  ├─ test_plan_context.py 计划快照：渲染、标记、没变化、清空、识别与补齐
 │  ├─ test_plan_loop.py    循环与对话框：假模型，断言同一回合的 system 与快照时序
 │  ├─ test_plan_tool.py    update_plan：接参、完整快照、错误结果、未绑定时的兜底
+│  ├─ test_goal.py         目标状态：规划门槛、完成校验、暂停/恢复、计划变化
+│  ├─ test_goal_context.py Goal 快照、/goal 状态、终端常驻栏
+│  ├─ test_goal_tools.py   get_goal / update_goal 与回合权限
+│  ├─ test_goal_loop.py    循环里的 Goal：模式工具、快照、续跑标记、取消
+│  ├─ test_goal_runner.py  Goal 调度：自动续跑、空转、暂停、恢复、清除
+│  ├─ test_goal_repl.py    对话框里的 /goal 命令和审批取消
+│  ├─ test_terminal.py     常驻栏、输入线程、审批问答、纯文本兜底
 │  ├─ test_subagents.py    子 agent：独立消息、共享锁、白名单、收尾、Ctrl-C 与 /new
 │  ├─ test_subagent_tools.py 四个管理工具：参数校验、未绑定兜底、JSON 结果
 │  ├─ test_skills.py       Skill：解析、优先级、冲突、上限、越界、刷新、白名单
@@ -568,6 +651,7 @@ CarryCode\
 ├─ docs\memory-system-plan.md 固定规则与项目记忆的设计计划、实施进度
 ├─ docs\memory-update-plan.md 项目记忆的后续调整：明确要求写入、批量门槛、整理保护、等待状态
 ├─ docs\system-prompt-assembly-plan.md 系统提示组装的设计计划与实施进度
+├─ docs\goal-migration-plan.md Goal 迁移计划、终端常驻栏和实施进度
 ├─ .env.example            密钥模板
 ├─ run-carrycode.cmd       一键启动，可在任意目录运行
 ├─ run-session-demo.cmd    会话保存/恢复演示（不联网、不需要 key）
@@ -580,7 +664,7 @@ CarryCode\
 
 忘了写 `RISK` 会被测试抓住；而且 `register()` 的缺省值落在"要问"那一边，不会静默放行。
 
-需要共享状态的工具（比如 `update_plan`、`load_skill`、`memory` 和四个子 agent 管理工具）走的是另一条路：工具层不许向上 import，所以状态由会话在启动时 `bind()` 进去，工具只负责接参和转字符串。四个管理工具共用 `tools/agents.py` 里那一个引用；`load_skill` 接的是 `SkillManager.load`，`memory` 接的是当前会话的写入入口（最终落在 `MemoryManager.remember`）。
+需要共享状态的工具（比如 `update_plan`、`load_skill`、`memory`、四个子 agent 管理工具和两个 Goal 工具）走的是另一条路：工具层不许向上 import，所以状态由会话在启动时 `bind()` 进去，工具只负责接参和转字符串。四个管理工具共用 `tools/agents.py` 里那一个引用；`load_skill` 接的是 `SkillManager.load`，`memory` 接的是当前会话的写入入口（最终落在 `MemoryManager.remember`），两个 Goal 工具共用 `tools/goal_bind.py` 里的 `GoalManager` 和两段渲染。
 
 ## 已知限制
 
@@ -591,7 +675,7 @@ CarryCode\
 - 子 agent 最多 40 步，报告进主上下文前截到 4,000 字符；撞到输出上限或步数上限时交回的部分带说明，不等于是完整结论。
 - `close_agent`、`/new` 和退出都要等 worker 真的停下；已经发出去的模型请求没法强杀，最多等它超时。
 - 综合请求只有一次：失败就把原始报告摆出来并标明没完成，不会自动重试。
-- 一回合最多 12 次模型请求；用满时补一次收尾请求，只给基于「已经做完的部分」的结论，可能仍不完整，终端会注明。
+- 一回合最多 12 次模型请求；普通回合用满时补一次收尾请求，只给基于「已经做完的部分」的结论，可能仍不完整，终端会注明。Goal 回合撞上限时这一轮直接结束，调度器再开一轮继续，不停 Goal。
 - Skill 每轮刷新一次：一轮中途新增或删掉的文件下一轮才生效；正文上限 10,000 字符，超了报错而不是截断。子 agent 的白名单是 `subagents.py` 里的常量，要改只能改代码。
 - 固定规则每轮读一次、整轮用一份快照；单份上限 20,000 字符、整轮 60,000 字符，超了报诊断并跳过那一份。只认 `CaAgent.md`，不支持 `@` 引用或规则目录。
 - 项目记忆每个项目一份，按项目根路径隔离：项目移动、换 worktree 之后不会被自动认成同一份。写入只有进程内串行化，没有跨进程锁。
@@ -603,10 +687,17 @@ CarryCode\
 - 筛选、提取和整理在轮后同步执行，各是一次不带工具的模型请求；失败只报诊断，进度停在原地下一轮重试，没有重试上限和告警。
 - 整理是多文件提交（正文、删除、目录各是独立的原子替换），不构成整体事务：中途失败可能留下部分改动，靠下一次达到阈值重做，没有回滚。
 - 提取输入按轮次和字符上限分批：单轮原始记录超过单批上限时这一轮不提取，进度停在它前面，不会裁掉输入又把整段日志标成已处理。
-- 会话只保存对话：计划、子 agent、审批记忆都不恢复；system 每轮按当前环境、规则和 Skill 目录重新组装，不保证和当时逐字相同。
+- 会话只保存对话：计划、Goal、子 agent、审批记忆都不恢复；system 每轮按当前环境、规则和 Skill 目录重新组装，不保证和当时逐字相同。
 - 计划快照只随压缩快照落盘；正常会话的计划快照不单独写会话记录，中断后从文件重建时丢了也不要紧，下一次请求之前会按当前内存状态补一份。
 - system 只放稳定内容，同一回合内逐字不变；规则文件或 Skill 目录一变，system 下一轮就变，历史前半段的前缀缓存要重新算。这里不承诺服务端一定命中缓存。
 - 计划快照会占上下文，也会参与压缩；它只保证「最后一份和当前计划一致」，不保证每次请求都重新发一遍。
+- Goal 是进程内状态：Goal 期间崩溃或退出，恢复会话只带回对话文字，Goal、计划和完成标准都要重新来。
+- 交互终端使用 prompt_toolkit；真实 API 下的 Goal 行为仍待验收。
+- Goal 的完成校验只检查结构，不核对检查说明里的证据；模型可以把没验证的事写成检查说明。
+- 暂停是协作式的：已经在路上的模型请求和工具不能强杀，`/goal pause` 会等它们返回或超时，等多久没有上限。
+- 连续空转保护只数自动续跑回合；初始用户回合不计入，恢复后的第一轮算自动续跑、会计入。
+- 非交互终端下 Goal 自动续跑是同步的，没有输入线程，执行期间无法输入 `/goal pause`；只有外部代码能在轮次之间调暂停。
+- Goal 栏只在交互终端里常驻；纯文本模式不显示栏，用 `/goal` 查看状态。
 - 恢复只回放对话文字：旧工具调用和结果不回放，模型需要时会重新读取或重新执行；中断轮次的工作区副作用仍然只能靠 `recovery` 警告和用户自己检查。
 - 压缩只在轮次边界发生：轮内上下文涨满会直接把请求打回去，没有提前收尾，也没有请求被拒后的自动补救。
 - 压缩后总量大约在 5 万 token 上下（摘要加最近一段），和窗口大小无关；`MIN_KEEP_MESSAGES` 是保底，窗口很小时它会占掉大部分预算。

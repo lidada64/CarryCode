@@ -147,8 +147,8 @@ class SkillTurnFixture(unittest.TestCase):
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            code = cli.run_turn(messages, task, session)
-        return {"code": code, "messages": messages, "shown": shown, "stdout": out.getvalue()}
+            result = cli.run_turn(messages, task, session)
+        return {"code": result.code, "kind": result.kind, "messages": messages, "shown": shown, "stdout": out.getvalue()}
 
 
 class CatalogInPromptTest(SkillTurnFixture):

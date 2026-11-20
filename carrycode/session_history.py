@@ -30,6 +30,8 @@
 - 计划快照是会话层在请求前补的动态上下文，不是用户说的话：完整投影按原样保留
   （模型下一次请求还要用），对话视图排除它。恢复后计划从空清单开始，旧快照不该
   被当成用户要求重新读一遍。
+- Goal 快照和计划快照同理：它是程序按需追加的状态，不属于用户对话；压缩后重建
+  对话视图时也要排除，否则恢复时会把“当前 Goal：…”当成用户说过的话。
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from .goal_context import is_snapshot as is_goal_snapshot
 from .plan_context import is_snapshot
 from .session_store import OUTCOMES, SYNTHETIC_STATES, Record, SessionError
 
@@ -367,7 +370,7 @@ class _Builder:
             # 对话视图也跟着换：摘要 + 尾段里的真实文字。记忆块和会话层补的计划快照
             # 都是内部上下文，不算用户说过的话。
             internal_texts = memory_texts | {
-                text for text in present if is_snapshot(text)
+                text for text in present if is_snapshot(text) or is_goal_snapshot(text)
             }
             self.conversation = _conversation_from(
                 self.messages, skip_texts=internal_texts
