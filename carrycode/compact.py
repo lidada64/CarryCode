@@ -260,7 +260,7 @@ def _result_text(content: Any) -> str:
     return str(content)
 
 
-def flatten(messages: list[dict[str, Any]]) -> str:
+def flatten(messages: list[dict[str, Any]], tool_result_limit: int = FLATTEN_TOOL_RESULT_CHARS) -> str:
     """把要压掉的那些消息摊平成纯文本，交给摘要模型。"""
     lines: list[str] = []
     for message in messages:
@@ -281,8 +281,8 @@ def flatten(messages: list[dict[str, Any]]) -> str:
                 lines.append(f"[{role} 调用 {block.get('name')}] {arguments}")
             elif kind == "tool_result":
                 body = _result_text(block.get("content"))
-                if len(body) > FLATTEN_TOOL_RESULT_CHARS:
-                    body = body[:FLATTEN_TOOL_RESULT_CHARS] + "…（截断）"
+                if len(body) > tool_result_limit:
+                    body = body[:tool_result_limit] + "…（截断）"
                 mark = "失败" if block.get("is_error") else "ok"
                 lines.append(f"[工具结果 {mark}] {body}")
             elif kind == "thinking":
@@ -447,6 +447,8 @@ def compress(
     *,
     strip_texts: Iterable[str] = (),
     inject_text: str = "",
+    reactive: bool = False,
+    on_retry: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]] | None:
     """压一次。成功返回新的 messages 列表，任何一步不成返回 None。
 
@@ -482,8 +484,23 @@ def compress(
             SUMMARY_SYSTEM,
             [],
         )
-    except (RuntimeError, OSError):
-        return None
+    except (RuntimeError, OSError) as error:
+        from .model_errors import ModelRequestError, is_context_overflow
+
+        if not reactive or not isinstance(error, ModelRequestError) or not is_context_overflow(error):
+            if reactive:
+                raise
+            return None
+        smaller = build_prompt(flatten(head, tool_result_limit=256))
+        if len(smaller) >= len(prompt):
+            raise
+        if on_retry is not None:
+            on_retry()
+        data = request(
+            [{"role": "user", "content": [{"type": "text", "text": smaller}]}],
+            SUMMARY_SYSTEM,
+            [],
+        )
 
     text = summary_text(data)
     if not text:

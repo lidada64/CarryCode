@@ -407,7 +407,7 @@ class FailureTest(ManagerFixture):
 
     def test_worker_that_ends_without_text_is_failed(self):
         manager = self.make_manager(
-            FakeModel(scripted({"content": [], "stop_reason": "end_turn"}))
+            FakeModel(scripted(*([{"content": [], "stop_reason": "end_turn"}] * 3)))
         )
         record = manager.spawn("查")
         _, records = manager.wait([record["agent_id"]], 5_000)

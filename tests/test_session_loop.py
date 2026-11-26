@@ -322,13 +322,15 @@ class SaveTurnTest(PersistenceFixture):
         self.assertEqual([block["tool_use_id"] for block in batch_blocks], ["tool_a", "tool_b"], "同批结果放在同一条 user 消息里")
 
     def test_empty_model_response_is_not_saved_as_an_assistant_message(self):
-        model = FakeModel([{"content": [], "stop_reason": "end_turn"}])
+        model = FakeModel([{"content": [], "stop_reason": "end_turn"}] * 3)
         code, messages = self.run_turn(self.make_session(model))
 
         self.assertEqual(code, 1)
-        self.assertEqual(messages, [session_history.text_message("user", "做点事")])
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "user")
+        self.assertEqual(len(messages[0]["content"]), 3)
         records = self.log.read()
-        self.assertEqual([record.data["type"] for record in records], ["session", "message", "turn_end"])
+        self.assertEqual([record.data["type"] for record in records], ["session", "message", "message", "message", "turn_end"])
         self.assertEqual(records[-1].data["outcome"], "incomplete")
         self.assertEqual(session_history.rebuild(records).messages, messages)
 
@@ -494,7 +496,7 @@ class CommandTest(PersistenceFixture):
         log.close()
         return log
 
-    def test_resume_restores_conversation_text_only(self):
+    def test_resume_restores_tool_history(self):
         partial = self._partial_tool_session()
         session = self.make_session(FakeModel([]))
         messages: list = []
@@ -503,17 +505,19 @@ class CommandTest(PersistenceFixture):
         self.addCleanup(session.record.close)
 
         self.assertEqual(code, 0)
-        self.assertEqual([message["role"] for message in messages], ["user", "assistant"])
+        self.assertEqual([message["role"] for message in messages], ["user", "assistant", "user", "assistant"])
         self.assertEqual([block["text"] for block in messages[0]["content"]], ["跑个命令"])
         self.assertEqual(
-            [block["text"] for block in messages[1]["content"]],
-            ["我先看看", "看完了"],
+            messages[1]["content"][0]["text"],
+            "我先看看",
         )
-        self.assertIn("恢复只回放对话文字", out)
+        self.assertEqual(messages[1]["content"][1]["type"], "tool_use")
+        self.assertEqual(messages[2]["content"][0]["type"], "tool_result")
+        self.assertIn("未在此展开", out)
         self.assertNotIn("bash:", out)
         self.assertIn("看完了", out)
 
-    def test_turn_after_resume_gets_no_tool_blocks(self):
+    def test_turn_after_resume_gets_tool_blocks(self):
         partial = self._partial_tool_session()
         model = FakeModel([text_reply("继续做完了")])
         session = self.make_session(model)
@@ -527,11 +531,11 @@ class CommandTest(PersistenceFixture):
         self.assertEqual(code, 0)
         self.assertTrue(model.calls, "恢复后接着跑了一轮")
         sent = model.calls[0]
-        self.assertNotIn("tool_use", json.dumps(sent, ensure_ascii=False))
-        self.assertNotIn("tool_result", json.dumps(sent, ensure_ascii=False))
+        self.assertIn("tool_use", json.dumps(sent, ensure_ascii=False))
+        self.assertIn("tool_result", json.dumps(sent, ensure_ascii=False))
         self.assertEqual([block["text"] for block in sent[0]["content"]], ["跑个命令"])
-        self.assertEqual([block["text"] for block in sent[1]["content"]], ["我先看看", "看完了"])
-        self.assertEqual([block["text"] for block in sent[2]["content"]], ["继续"])
+        self.assertEqual(sent[1]["content"][0]["text"], "我先看看")
+        self.assertEqual([block["text"] for block in sent[-1]["content"]], ["继续"])
 
     def test_resume_failure_keeps_the_current_session(self):
         broken_id = "20260405-153012-deadbeef"

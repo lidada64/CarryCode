@@ -114,6 +114,11 @@ class Permissions:
     def check(self, tool: str, args: dict[str, Any], spec: dict[str, Any]) -> Decision:
         risk, lines = self._assess(tool, args, spec)
 
+        if spec.get("mcp"):
+            if self.mode == "readonly":
+                return Decision(False, MSG_READONLY)
+            return self._ask(tool, args, risk, "要调用未知 MCP 工具，允许吗？", lines, locked=True)
+
         # 2. 永久禁止（禁令命令、禁区文件）
         if risk == "forbidden":
             return Decision(False, MSG_FORBIDDEN)

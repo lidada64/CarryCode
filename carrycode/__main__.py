@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import threading
 import time
@@ -293,7 +294,7 @@ class Session:
         started = time.monotonic()
         try:
             with self.activity("等待模型响应"):
-                data = self.model.call(messages, system, tools)
+                data = self.model.call(messages, system, tools, self.current_cancel)
         finally:
             self.stats.record_request(purpose, time.monotonic() - started)
         self.stats.record_usage(data.get("usage"))
@@ -371,6 +372,9 @@ def _describe_call(call: dict[str, Any]) -> str:
     args = call.get("input") or {}
     if name == "bash":
         return f"bash: {args.get('command', '')}"
+    if name.startswith("mcp__"):
+        from .mcp import redact
+        args = redact(args)
     detail = json.dumps(args, ensure_ascii=False)
     if len(detail) > 120:
         detail = detail[:120] + "…"
@@ -479,24 +483,22 @@ def _open_history(session: Session, session_id: str) -> History | None:
     session.record = log
     if old is not None:
         old.close()
-    # 恢复出来的情境只有对话文字：注入集合清空，下一轮按当前记忆重新筛选；
-    # 历史整份换过，旧用量锚点也不再对应任何现存内容。
-    session.memory_context.reset()
+    # 保留已经完成的工具调用及结果；未完成调用由重建器补上中断结果。
+    session.memory_context.load(history.memory_blocks)
     session.context_anchor = None
-    session.restored_conversation = True
+    session.restored_conversation = False
     return history
 
 
 def _resume_into(session: Session, messages: list[dict[str, Any]], session_id: str) -> bool:
     """恢复一条会话：换掉 messages、清空计划和子 agent，先显示历史再等用户输入。
 
-    恢复的只是对话文字（用户问题和 assistant 回答）：旧工具调用和结果不回放，
-    记忆注入块也不回放，下一轮需要时重新执行或重新筛选。
+    恢复历史消息及工具结果，不重新执行历史调用。
     """
     history = _open_history(session, session_id)
     if history is None:
         return False
-    messages[:] = history.conversation
+    messages[:] = history.messages
     session.plan.reset()
     session.subagents.reset()
     _print_history(history, session.record.path if session.record is not None else None)
@@ -557,8 +559,7 @@ def _print_history(history: History, path: Path | None = None, *, conversation_o
         )
         if skipped:
             _line(
-                f"（恢复只回放对话文字：{skipped} 条工具调用/结果、内部提示或记忆注入没有展开；"
-                "需要时重新执行或重新读取）"
+                f"（{skipped} 条工具调用/结果、内部提示或记忆注入未在此展开）"
             )
     _line()
     if not history.turns:
@@ -717,6 +718,8 @@ def _context_size(session: Session, messages: list[dict[str, Any]]) -> int:
 def _compress(
     session: Session,
     messages: list[dict[str, Any]],
+    *,
+    reactive: bool = False,
 ) -> tuple[list[dict[str, Any]] | None, int]:
     """压一次，返回 (新的消息列表, 压缩前的占用)。不落盘、不换内存。
 
@@ -736,6 +739,8 @@ def _compress(
         # 旧注入不进摘要、也不留在尾段；本轮有效的块放在摘要后面
         strip_texts=session.memory_context.active_texts(messages),
         inject_text=session.memory_context.reinject_text(messages),
+        reactive=reactive,
+        on_retry=lambda: _line("（摘要输入过长，正在缩短旧工具输出后重试摘要）", sys.stderr),
     )
     if new is None:
         session.context_anchor = anchor
@@ -1121,9 +1126,34 @@ def _main_steps(
         _ensure_goal_visible(current, session)
         _ensure_plan_visible(current, session)
 
+    def recover_context(current):
+        if recorder is None or session.record is None:
+            return False
+        _line("（上下文超限，正在压缩历史后重试）", sys.stderr)
+        new, _ = _compress(session, current, reactive=True)
+        if new is None:
+            return False
+        recorder.compact(new)
+        current[:] = new
+        session.context_anchor = None
+        session.memory_context.rebase(current)
+        return True
+
+    def request_with_recovery(current, system_text, tools):
+        from .model_errors import ModelRequestError, is_context_overflow
+
+        try:
+            return session.request(current, system_text, tools)
+        except ModelRequestError as error:
+            if not (is_context_overflow(error) or error.status == 413):
+                raise
+            if not recover_context(current):
+                raise
+            return session.request(current, system_text, tools)
+
     outcome = agent_loop.run_steps(
         messages,
-        request=session.request,
+        request=request_with_recovery,
         system=render_system,
         tools=schemas,
         execute=execute,
@@ -1131,6 +1161,7 @@ def _main_steps(
         on_text=on_text,
         on_tools_done=_line,
         before_step=before_step,
+        recover_context=recover_context,
         record=recorder,
         cancel=cancel,
     )
@@ -1698,7 +1729,53 @@ def _shutdown(session: Session) -> None:
         _line("（又按了一次 Ctrl-C：不再等子 agent，直接退出）", sys.stderr)
 
 
+def _mcp_command(argv: list[str]) -> int:
+    from .mcp import NAME, load_config, save_config, safe_endpoint, valid_url
+
+    parser = argparse.ArgumentParser(prog="carrycode mcp")
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add")
+    add.add_argument("name")
+    add.add_argument("--url", required=True)
+    add.add_argument("--bearer-token-env")
+    commands.add_parser("list")
+    remove = commands.add_parser("remove")
+    remove.add_argument("name")
+    args = parser.parse_args(argv)
+    try:
+        servers = load_config()
+        if args.command == "list":
+            for name, config in sorted(servers.items()):
+                _line(f"{name}: {safe_endpoint(config['url'])}")
+        elif args.command == "add":
+            if not NAME.fullmatch(args.name) or not valid_url(args.url):
+                raise ValueError("服务名只能包含字母、数字、下划线和连字符；URL 必须是 HTTP(S) 地址且不能含凭据或片段。")
+            if args.name in servers:
+                raise ValueError("服务名已存在；请先删除再添加。")
+            entry = {"url": args.url}
+            if args.bearer_token_env:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.bearer_token_env):
+                    raise ValueError("认证环境变量名称无效。")
+                entry["bearerTokenEnv"] = args.bearer_token_env
+            servers[args.name] = entry
+            save_config(servers)
+            _line(f"已添加 MCP 服务 {args.name}，下次启动生效。")
+        else:
+            if args.name not in servers:
+                raise ValueError("服务不存在。")
+            del servers[args.name]
+            save_config(servers)
+            _line(f"已删除 MCP 服务 {args.name}，下次启动生效。")
+        return 0
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        _line(f"MCP: {error}", sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "mcp":
+        return _mcp_command(raw_argv[1:])
     args = build_parser().parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -1803,14 +1880,17 @@ def main(argv: list[str] | None = None) -> int:
         history = _open_history(session, args.resume)
         if history is None:
             return 2
-        # 只恢复对话文字：工具调用和结果不回放，避免把一长串过期证据带回上下文
-        messages = history.conversation
+        # 保留旧工具调用和结果，不会重新执行它们。
+        messages = history.messages
     else:
         started, problem = _start_new_session(session)
         if not started:
             _line(f"（本次对话不会保存：{problem}）", sys.stderr)
 
+    from .mcp import Manager as McpManager
+    mcp_manager = McpManager(lambda message: _line(message, sys.stderr))
     try:
+        mcp_manager.start()
         if not task:
             # 没给任务就进对话框
             try:
@@ -1836,6 +1916,7 @@ def main(argv: list[str] | None = None) -> int:
             _line(f"✗ {error}", sys.stderr)
             return 1
     finally:
+        mcp_manager.close()
         # 先收子 agent，再出报告：报告里的请求数把子 agent 的也算进去。
         # 正常退出、Ctrl-C、请求失败都算会话结束，报告只出一次，放在这里最省心。
         _print_saved_session(session)

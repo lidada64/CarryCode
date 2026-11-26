@@ -80,6 +80,14 @@ python -m carrycode --resume 20260405-153012-1a2b3c4d "接着改"   # 恢复后�
 
 它用本地假模型跑真正的 `run_turn` 和真正的会话文件，依次演示：三份 `CaAgent.md` 的覆盖顺序 → 用户明确要求记住、`memory` 工具当场写入 → 次轮筛选并注入 → 压缩后摘要后面仍然有记忆 → 重启恢复不重复追加 → 同一项目的新会话复用记忆。过程中还能看到 5 轮门槛：短对话要攒够才发批量提取请求。全部数据落在 `.demo-memory/`。
 
+想看错误兜底实际怎么工作（同样不联网、不要 key）：
+
+```powershell
+.\run-recovery-demo.cmd
+```
+
+它按脚本让本地假服务回 429/529/500/坏 JSON/慢响应，把三层兜底逐个跑一遍：模型请求层的重试、共享冷却、放弃；循环层的续写和压缩后继续；入口层「上下文超限 → 真压一次 → 重发」。每个场景都写清注入什么、代码怎么判定、实际做了什么、没有兜底会怎样，最后一张判定表。全部数据落在 `.demo-recovery/`，十几秒跑完。
+
 ## 配置
 
 读仓库根的 `.env`，同名环境变量优先级更高：
@@ -211,6 +219,20 @@ system 在一个回合开头组装一次（`carrycode/prompt.py`），整轮原�
 估算没用 tokenizer：按内容 JSON 长度除以 3，再用每次响应报的真实用量自校准。中文会低估一半左右，所以阈值本身留了 15% 的余量。
 
 不联网看效果：`.\run-compact-demo.cmd`。
+
+### 错误兜底
+
+失败按影响面分三层处理。错误本身不会被吞成一句话：状态码、错误码、请求 ID、重试相关的响应头都留在 `ModelRequestError` 上，判断怎么恢复时取得到。
+
+一次请求失败时（`model.py`），429、529、5xx，以及超时和连不上都会重试，最多两次，总共最多等 30 秒。服务给了 `Retry-After` 就按它等；超过 30 秒就不再等，直接把错误报出来。额度耗尽（`enforced_spend_limit_reached`）、400 这类请求本身的问题、以及 `x-should-retry: false` 都不重试。429/529 还会设置一段进程内共享冷却，主 agent、子 agent 和摘要请求一起等；等待期间收到停止请求会立刻退出。
+
+回答不完整时（`agent_loop.py`），`max_tokens` 截断、空回复、`pause_turn`、`model_context_window_exceeded` 会先续写，同一个回合里最多两次。截断的工具调用不执行，历史里补一句续写提示；两次之后还不行，这一轮就按没完成报，不把半截回答当结果。
+
+上下文超限时（`__main__.py`），主 agent 收到明确的超限或 413，先把压缩快照落盘，再换内存里的历史，然后用同一份 system 重发一次。压不成（消息太少、省不下 20%）就保留原历史，把原错误报出来，不硬发、也不换半份历史。
+
+重试只重发模型请求，已经执行的工具不会重跑；冷却只在一个进程内共享，不协调其他进程或应用。
+
+不联网看这些分支实际怎么走：`.\run-recovery-demo.cmd`。
 
 ### 计划
 
@@ -568,6 +590,7 @@ CarryCode\
 │  ├─ __init__.py          版本号
 │  ├─ __main__.py          入口：装配会话、主回合与收尾、对话框、终端输出、恢复
 │  ├─ model.py             一次模型请求：共享锁、超时、错误转换、load_config
+│  ├─ model_errors.py      请求错误：状态码、错误码、请求 ID、重试响应头（ModelRequestError）
 │  ├─ agent_loop.py        模型 → 工具 → 模型的循环 + 收尾综合（主、子共用）
 │  ├─ session_store.py     会话文件：目录、ID、跨进程锁、追加写、读取与校验
 │  ├─ session_history.py   记录 → 模型 messages + 展示条目（纯内存投影）
@@ -641,10 +664,12 @@ CarryCode\
 │  ├─ test_compact.py      压缩：窗口表、估算校准、切口对齐、落盘与恢复
 │  ├─ test_session_loop.py 会话集成：真文件 + 假模型，保存/恢复/中断/命令
 │  ├─ test_render.py       渲染：纯文本兜底的结构与"不出 ANSI"
-│  └─ test_session_report.py 会话报告与钩子：不联网，只断言拼出来的东西对不对
+│  ├─ test_session_report.py 会话报告与钩子：不联网，只断言拼出来的东西对不对
+│  └─ test_model_recovery.py 错误兜底：结构化错误、有限重试、共享冷却、取消、截断与压缩后重试
 ├─ scripts\session_demo.py 演示：本地假模型 + 真 CLI，走一遍保存/中断/恢复
 ├─ scripts\compact_demo.py 演示：本地假模型，几十轮之后看到一次压缩
 ├─ scripts\memory_demo.py  演示：规则优先级、memory 工具写入、注入、压缩、恢复、新会话
+├─ scripts\recovery_demo.py 演示：本地假服务 + 脚本化故障，逐条看兜底做了什么
 ├─ docs\permission-design.md  审批的设计与决策记录（D1–D6）
 ├─ docs\session-persistence-plan.md  会话持久化的施工计划与验收标准
 ├─ docs\compact-plan.md    上下文压缩的实现计划与取舍记录
@@ -652,11 +677,13 @@ CarryCode\
 ├─ docs\memory-update-plan.md 项目记忆的后续调整：明确要求写入、批量门槛、整理保护、等待状态
 ├─ docs\system-prompt-assembly-plan.md 系统提示组装的设计计划与实施进度
 ├─ docs\goal-migration-plan.md Goal 迁移计划、终端常驻栏和实施进度
+├─ docs\error-recovery-plan.md 错误兜底的范围、等待预算与验证方式
 ├─ .env.example            密钥模板
 ├─ run-carrycode.cmd       一键启动，可在任意目录运行
 ├─ run-session-demo.cmd    会话保存/恢复演示（不联网、不需要 key）
 ├─ run-compact-demo.cmd    上下文压缩演示（不联网、不需要 key）
 ├─ run-memory-demo.cmd     固定规则与项目记忆演示（不联网、不需要 key）
+├─ run-recovery-demo.cmd   错误兜底演示（不联网、不需要 key）
 └─ pyproject.toml          包元数据
 ```
 
@@ -709,3 +736,17 @@ CarryCode\
 ## 密钥红线
 
 本仓库是公开的：`.env` 被 `.gitignore` 排除，永不入库；模板是 `.env.example`。
+
+## MCP 远程工具
+
+使用 Streamable HTTP 登记服务，管理命令不需要模型 API Key：
+
+```shell
+carrycode mcp add docs --url https://docs.example.com/mcp
+carrycode mcp list
+carrycode mcp remove docs
+```
+
+需要 Bearer 认证时，在添加命令中指定 `--bearer-token-env ENV_NAME`，并在启动 CarryCode 前设置该环境变量。配置保存在 `~/.carrycode/mcp.json`；配置变更在下次启动时生效。同名服务需先删除再添加。
+
+启动时发现远程工具；每次调用都需单独批准，`--yes` 也不跳过审批，`--readonly` 会拒绝远程工具。远端调用超时或中断后，结果可能未知，程序不会自动重发。

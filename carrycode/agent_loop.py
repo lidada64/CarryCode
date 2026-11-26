@@ -36,6 +36,9 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+from .model import Closed
+from .session_history import append_message, text_message
+
 
 class Recorder(Protocol):
     """主循环愿意写下来的三件事。真正的实现把每件事变成一行 JSONL。"""
@@ -105,6 +108,7 @@ def run_steps(
     on_text: Callable[[str, bool], None] | None = None,
     on_tools_done: Callable[[], None] | None = None,
     before_step: Callable[[list[dict[str, Any]]], None] | None = None,
+    recover_context: Callable[[list[dict[str, Any]]], bool] | None = None,
     record: Recorder | None = None,
     cancel: threading.Event | None = None,
 ) -> Outcome:
@@ -125,17 +129,70 @@ def run_steps(
     补一条“没有执行”的占位，历史始终是配对完整的。
     """
     executed = 0
+    recoveries = 0
     for step in range(max_steps):
         if _is_cancelled(cancel):
             return _cancelled(step, executed)
         if before_step is not None:
             before_step(messages)
-        data = request(messages, system(step), tools)
+        try:
+            data = request(messages, system(step), tools)
+        except Closed:
+            if _is_cancelled(cancel):
+                return _cancelled(step, executed)
+            raise
         blocks = [block for block in data.get("content") or [] if isinstance(block, dict)]
         tool_calls = [block for block in blocks if block.get("type") == "tool_use"]
         text = _text_of(blocks)
         stop_reason = data.get("stop_reason")
         final = stop_reason != "tool_use"
+
+        if stop_reason == "model_context_window_exceeded":
+            safe_blocks = [block for block in blocks if block.get("type") != "tool_use"]
+            if safe_blocks:
+                message = {"role": "assistant", "content": safe_blocks}
+                if record is not None:
+                    record.message(message)
+                append_message(messages, message)
+            if recoveries < 2 and recover_context is not None:
+                continuation = text_message("user", "上下文已满，请在压缩后继续完成任务。")
+                if record is not None:
+                    record.message(continuation, internal="recovery")
+                append_message(messages, continuation)
+                if recover_context(messages):
+                    recoveries += 1
+                    continue
+            return Outcome(kind="failed", code=1, final_text=text, stop_reason=stop_reason,
+                           problem="（上下文窗口已满，无法继续压缩）", steps=step + 1, tool_calls=executed)
+
+        # 截断的工具调用可能不完整，不能执行或写入未配对的历史。
+        if recoveries < 2 and (stop_reason == "max_tokens" or (not blocks and stop_reason != "tool_use")):
+            recoveries += 1
+            safe_blocks = [block for block in blocks if block.get("type") != "tool_use"]
+            if safe_blocks:
+                message = {"role": "assistant", "content": safe_blocks}
+                if record is not None:
+                    record.message(message)
+                append_message(messages, message)
+                if text and on_text is not None:
+                    on_text(text, False)
+            continuation = text_message("user", "上一次回答不完整，请从当前进度继续，完成任务所需的下一步。")
+            if record is not None:
+                record.message(continuation, internal="recovery")
+            append_message(messages, continuation)
+            continue
+
+        if stop_reason == "pause_turn" and recoveries < 2:
+            recoveries += 1
+            if blocks:
+                message = {"role": "assistant", "content": blocks}
+                if record is not None:
+                    record.message(message)
+                append_message(messages, message)
+            continue
+
+        if stop_reason == "max_tokens":
+            blocks = [block for block in blocks if block.get("type") != "tool_use"]
 
         # 空响应不制造无效的模型历史：没有 blocks 就什么都不追加。
         if blocks:
@@ -161,6 +218,9 @@ def run_steps(
 
         # 边界只看 stop_reason：tool_use 表示「还要调工具」，其余都收尾。
         if final:
+            if stop_reason == "pause_turn":
+                return Outcome(kind="failed", code=1, final_text=text, stop_reason=stop_reason,
+                               problem="（模型多次暂停，已停止本轮）", steps=step + 1, tool_calls=executed)
             if not text:
                 return Outcome(
                     kind="failed",

@@ -422,7 +422,7 @@ class MemoryLoopTest(LoopCase):
         self.assertTrue(block)
         log.close()
 
-        # 恢复只带回对话文字：旧注入块和工具块都不回放
+        # 恢复完整消息与记忆注入状态。
         reopened = self.store.open(log.id)
         history = session_history.rebuild(reopened.read())
         reopened.close()
@@ -434,15 +434,15 @@ class MemoryLoopTest(LoopCase):
             resumed_ok = cli._resume_into(resumed, resumed_messages, log.id)
 
         self.assertTrue(resumed_ok)
-        self.assertEqual(resumed_messages, history.conversation)
-        self.assertEqual(self.memory_block_text(resumed_messages), "")
-        self.assertEqual(resumed.memory_context.blocks, ())
+        self.assertEqual(resumed_messages, history.messages)
+        self.assertEqual(self.memory_block_text(resumed_messages), block)
+        self.assertTrue(resumed.memory_context.blocks)
         self.assertIn("以后写 Python 用 tab 缩进", self.texts(resumed_messages)[0])
 
-        # 下一轮重新筛选：同一修订在新的上下文里重新注入一次
+        # 下一轮不重复注入已恢复的同一修订。
         self.run_turn(resumed, resumed_messages, "缩进和行宽按什么来？")
         injects = self.memory_injects(resumed.record)
-        self.assertEqual(len(injects), 2, "恢复后的上下文里没有那块记忆，应该重新注入")
+        self.assertEqual(len(injects), 1)
         self.assertEqual(injects[-1]["text"], block)
         self.assertEqual(self.texts(resumed_messages).count(block), 1)
 
